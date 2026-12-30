@@ -15,6 +15,10 @@ https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
 # Internet Archive: Project Gutenberg public-domain texts
 ia-search:collection:gutenberg AND mediatype:texts
 
+# Seed kits (seed-kits/README.md) are added by seed-kits/seedkit.py, not here.
+# On another node, pin a kit with its magnet link:
+# keep magnet:?xt=urn:btih:...
+
 # Example of a pinned book you always want offline (pick a real file from
 # https://download.kiwix.org/zim/ and add .torrent to its name):
 # keep https://download.kiwix.org/zim/wikibooks/<file>.zim.torrent

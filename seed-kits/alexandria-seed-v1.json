@@ -1,0 +1,251 @@
+{
+  "kit": "alexandria-seed-v1",
+  "title": "New Library of Alexandria: initial seed kit",
+  "description": "25 public-domain and openly licensed works: philosophy, law and governance; foundational science and mathematics; modern OpenStax reference textbooks; world literature.",
+  "checked": "2026-12-30",
+  "works": [
+    {
+      "n": 1, "file": "01-marcus-aurelius-meditations.epub",
+      "section": "Philosophy, law and governance",
+      "title": "Thoughts of Marcus Aurelius Antoninus (Meditations)",
+      "creator": "Marcus Aurelius",
+      "edition": "Translated by George Long (1862)",
+      "source": {"type": "gutenberg", "id": 15877},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 2, "file": "02-plato-republic.epub",
+      "section": "Philosophy, law and governance",
+      "title": "The Republic",
+      "creator": "Plato",
+      "edition": "Translated by Benjamin Jowett",
+      "source": {"type": "gutenberg", "id": 1497},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 3, "file": "03-aristotle-nicomachean-ethics.epub",
+      "section": "Philosophy, law and governance",
+      "title": "The Nicomachean Ethics of Aristotle",
+      "creator": "Aristotle",
+      "edition": "Everyman's Library text with an introduction by J. A. Smith (1911); Project Gutenberg does not name the translator (this edition used D. P. Chase's 1847 translation)",
+      "source": {"type": "gutenberg", "id": 8438},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 4, "file": "04-sun-tzu-art-of-war.epub",
+      "section": "Philosophy, law and governance",
+      "title": "The Art of War",
+      "creator": "Sun Tzu",
+      "edition": "Translated by Lionel Giles (1910)",
+      "source": {"type": "gutenberg", "id": 132},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 5, "file": "05-machiavelli-the-prince.epub",
+      "section": "Philosophy, law and governance",
+      "title": "The Prince",
+      "creator": "Niccolo Machiavelli",
+      "edition": "Translated by W. K. Marriott (1908)",
+      "source": {"type": "gutenberg", "id": 1232},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 6, "file": "06-locke-second-treatise-of-government.epub",
+      "section": "Philosophy, law and governance",
+      "title": "Second Treatise of Government",
+      "creator": "John Locke",
+      "edition": "Original English text (1689)",
+      "source": {"type": "gutenberg", "id": 7370},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 7, "file": "07-hamilton-madison-jay-federalist-papers.epub",
+      "section": "Philosophy, law and governance",
+      "title": "The Federalist Papers",
+      "creator": "Alexander Hamilton, James Madison, John Jay",
+      "edition": "Original English text (1787-1788)",
+      "source": {"type": "gutenberg", "id": 1404},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 8, "file": "08-euclid-elements-books-1-6.pdf",
+      "section": "Foundational science and mathematics",
+      "title": "The First Six Books of the Elements of Euclid",
+      "creator": "Euclid",
+      "edition": "Edited by John Casey (1885). Books I-VI only: Project Gutenberg has no complete English Elements. PDF, because the math is typeset.",
+      "source": {"type": "gutenberg-file", "id": 21076, "name": "21076-pdf.pdf"},
+      "license": "public-domain-us",
+      "notes": "Partial work (books I-VI of XIII). T. L. Heath's complete translation (1908) is public domain in the US but is only available as scans elsewhere."
+    },
+    {
+      "n": 9, "file": "09-newton-principia.epub",
+      "section": "Foundational science and mathematics",
+      "title": "Newton's Principia: The Mathematical Principles of Natural Philosophy",
+      "creator": "Isaac Newton",
+      "edition": "Translated by Andrew Motte (1729), American edition by N. W. Chittenden (New York: Daniel Adee, 1846)",
+      "source": {"type": "gutenberg", "id": 76404},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 10, "file": "10-darwin-origin-of-species.epub",
+      "section": "Foundational science and mathematics",
+      "title": "On the Origin of Species by Means of Natural Selection",
+      "creator": "Charles Darwin",
+      "edition": "First edition (1859)",
+      "source": {"type": "gutenberg", "id": 1228},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 11, "file": "11-einstein-relativity.epub",
+      "section": "Foundational science and mathematics",
+      "title": "Relativity: The Special and General Theory",
+      "creator": "Albert Einstein",
+      "edition": "Translated by Robert W. Lawson (1920)",
+      "source": {"type": "gutenberg", "id": 5001},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 12, "file": "12-faraday-experimental-researches-in-electricity-vol-1.epub",
+      "section": "Foundational science and mathematics",
+      "title": "Experimental Researches in Electricity, Volume 1",
+      "creator": "Michael Faraday",
+      "edition": "Volume 1 (Series I-XIV, 1839)",
+      "source": {"type": "gutenberg", "id": 14986},
+      "license": "public-domain-us",
+      "notes": "Partial work: Project Gutenberg has only volume 1 of 3."
+    },
+    {
+      "n": 13, "file": "13-openstax-calculus-volume-1.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "Calculus Volume 1",
+      "creator": "Gilbert Strang, Edwin \"Jed\" Herman, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "calculus-volume-1",
+                 "fallback": "https://assets.openstax.org/oscms-prodcms/media/documents/calculus-volume-1_-_WEB.pdf"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 14, "file": "14-openstax-university-physics-volume-1.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "University Physics Volume 1",
+      "creator": "Samuel J. Ling, Jeff Sanny, William Moebs, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "university-physics-volume-1"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 15, "file": "15-openstax-chemistry-2e.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "Chemistry 2e",
+      "creator": "Paul Flowers, Klaus Theopold, Richard Langley, William R. Robinson, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "chemistry-2e",
+                 "fallback": "https://assets.openstax.org/oscms-prodcms/media/documents/chemistry-2e_-_WEB.pdf"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 16, "file": "16-openstax-biology-2e.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "Biology 2e",
+      "creator": "Mary Ann Clark, Matthew Douglas, Jung Choi, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "biology-2e",
+                 "fallback": "https://assets.openstax.org/oscms-prodcms/media/documents/Biology-2e_-_WEB.pdf"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 17, "file": "17-openstax-anatomy-and-physiology-2e.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "Anatomy and Physiology 2e",
+      "creator": "J. Gordon Betts, Peter DeSaix, Eddie Johnson, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "anatomy-and-physiology-2e",
+                 "fallback": "https://assets.openstax.org/oscms-prodcms/media/documents/anatomy-and-physiology-2e_-_WEB.pdf"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 18, "file": "18-openstax-principles-of-economics-3e.pdf",
+      "section": "Modern reference textbooks (OpenStax)",
+      "title": "Principles of Economics 3e",
+      "creator": "Steven A. Greenlaw, David Shapiro, Daniel MacDonald, et al.",
+      "edition": "OpenStax, current web PDF",
+      "source": {"type": "openstax", "slug": "principles-economics-3e"},
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "n": 19, "file": "19-homer-odyssey.epub",
+      "section": "World literature and historical classics",
+      "title": "The Odyssey",
+      "creator": "Homer",
+      "edition": "Prose translation by Samuel Butler (1900)",
+      "source": {"type": "gutenberg", "id": 1727},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 20, "file": "20-shakespeare-complete-works.epub",
+      "section": "World literature and historical classics",
+      "title": "The Complete Works of William Shakespeare",
+      "creator": "William Shakespeare",
+      "edition": "Project Gutenberg's collected edition",
+      "source": {"type": "gutenberg", "id": 100},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 21, "file": "21-cervantes-don-quixote.epub",
+      "section": "World literature and historical classics",
+      "title": "Don Quixote",
+      "creator": "Miguel de Cervantes Saavedra",
+      "edition": "Translated by John Ormsby (1885)",
+      "source": {"type": "gutenberg", "id": 996},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 22, "file": "22-shelley-frankenstein.epub",
+      "section": "World literature and historical classics",
+      "title": "Frankenstein; or, The Modern Prometheus",
+      "creator": "Mary Wollstonecraft Shelley",
+      "edition": "Project Gutenberg's main edition (#84); the 1818 and 1831 texts are also on Project Gutenberg as #41445 and #42324",
+      "source": {"type": "gutenberg", "id": 84},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 23, "file": "23-austen-pride-and-prejudice.epub",
+      "section": "World literature and historical classics",
+      "title": "Pride and Prejudice",
+      "creator": "Jane Austen",
+      "edition": "Original English text (1813)",
+      "source": {"type": "gutenberg", "id": 1342},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 24, "file": "24-melville-moby-dick.epub",
+      "section": "World literature and historical classics",
+      "title": "Moby-Dick; or, The Whale",
+      "creator": "Herman Melville",
+      "edition": "Original English text (1851)",
+      "source": {"type": "gutenberg", "id": 2701},
+      "license": "public-domain-us"
+    },
+    {
+      "n": 25, "file": "25-tolstoy-war-and-peace.epub",
+      "section": "World literature and historical classics",
+      "title": "War and Peace",
+      "creator": "Leo Tolstoy",
+      "edition": "Translated by Louise and Aylmer Maude",
+      "source": {"type": "gutenberg", "id": 2600},
+      "license": "public-domain-us"
+    }
+  ],
+  "licenses": {
+    "public-domain-us": {
+      "name": "Public domain in the USA (Project Gutenberg)",
+      "url": "https://www.gutenberg.org/policy/permission.html",
+      "terms": "Public domain in the United States. Each file is an unmodified Project Gutenberg ebook and carries the Project Gutenberg License inside it; keep the file unchanged when you share it. Check the copyright laws of your country before sharing outside the US."
+    },
+    "CC-BY-NC-SA-4.0": {
+      "name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International",
+      "url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "terms": "Free to share and adapt with attribution to OpenStax and the book's authors, for noncommercial purposes only, and adaptations must use the same license. OpenStax also states that its books may not be used to train large language models without its written permission."
+    }
+  }
+}

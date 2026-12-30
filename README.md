@@ -21,6 +21,7 @@ pharos-ember/
 ├── qbittorrent/              one-time setup script for qBittorrent (see qbittorrent/README.md)
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
 ├── torznab/                  Torznab indexer for Prowlarr over open catalogs (see torznab/README.md)
+├── seed-kits/                kits of open works this node builds and seeds itself (see seed-kits/README.md)
 ├── LICENSE                   GNU AGPL-3.0
 └── controller/               the automation controller (Python)
     ├── Dockerfile
