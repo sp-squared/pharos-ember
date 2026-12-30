@@ -34,6 +34,16 @@ services:
       - "${WEBUI_BIND:-127.0.0.1}:8080:8080"          # qBittorrent WebUI
       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}"
       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}/udp"
+    # Gluetun's own check, with time to connect: a WireGuard tunnel can take a
+    # minute and a few tries (more inside a router VPN), and Compose would
+    # otherwise give up on everything that waits for it.
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 3m
+      start_interval: 5s
+      retries: 3
     restart: unless-stopped
 
   qbittorrent:
