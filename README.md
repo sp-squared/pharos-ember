@@ -1,4 +1,4 @@
-# Pharos Ember
+# Pharos Ember (Ⲫⲁⲣⲟⲥ Ⲉⲙⲃⲉⲣ)
 
 A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN
 and serves them offline through Kiwix.
