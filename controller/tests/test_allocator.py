@@ -393,3 +393,18 @@ def test_remove_mode_also_takes_torrents_it_stopped_earlier(tmp_path):
     qb.finish("small", swarm_seeds=0)
     assert alloc.run_once()["over_quota"] == ["magnet"]
     assert names(qb) == ["small"]                     # the dead finished one stays
+
+
+def test_disk_that_reports_no_size_falls_back_to_quota(tmp_path):
+    alloc, qb = setup(tmp_path, {"a": 1, "b": 1}, {"a": 1, "b": 2}, max_storage=10 * GB)
+    alloc.disk_free = lambda: None
+    assert sorted(alloc.run_once()["added"]) == ["a", "b"]
+
+
+def test_zero_size_mount_detected(tmp_path, monkeypatch):
+    import collections
+    Usage = collections.namedtuple("Usage", "total used free")
+    monkeypatch.setattr(app.shutil, "disk_usage", lambda p: Usage(0, 0, 0))
+    assert app._disk_free(str(tmp_path)) is None
+    monkeypatch.setattr(app.shutil, "disk_usage", lambda p: Usage(100, 40, 60))
+    assert app._disk_free(str(tmp_path)) == 60

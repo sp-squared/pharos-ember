@@ -139,7 +139,7 @@ class Allocator:
         self.http = http or requests.Session()
         self.http.headers.setdefault("User-Agent", "new-alexandria-allocator/1.1")
         self.now = now
-        self.disk_free = disk_free or (lambda: shutil.disk_usage(cfg.downloads).free)
+        self.disk_free = disk_free or (lambda: _disk_free(cfg.downloads))
         self.db = db or StateDB(cfg.db_file, now=now)
         self.configured = False
 
@@ -258,9 +258,13 @@ class Allocator:
 
     def available(self, used: int, ours: list[dict]) -> int:
         """Bytes we may still commit: quota left, and real free disk minus the reserve."""
+        quota_left = self.cfg.max_storage - used
+        free = self.disk_free()
+        if free is None:            # the mount doesn't report its size: quota only
+            return max(0, quota_left)
         still_to_download = sum(max(t.get("amount_left", 0), 0) for t in ours)
-        disk = self.disk_free() - self.cfg.min_free - still_to_download
-        return max(0, min(self.cfg.max_storage - used, disk))
+        disk = free - self.cfg.min_free - still_to_download
+        return max(0, min(quota_left, disk))
 
     # ---- candidates
     def ranked_candidates(self, present: set[str]) -> list[dict]:
@@ -485,6 +489,24 @@ def fewest_covering(torrents: list[dict], needed: int) -> list[dict]:
         chosen.append(t)
         freed += alloc_size(t)
     return chosen
+
+
+_warned_disk = False
+
+
+def _disk_free(path: str):
+    """Free bytes at path, or None when the filesystem reports no size at all.
+    Some Docker Desktop folder mounts from Windows report 0 total and 0 free;
+    treating that as a full disk would stop the node from ever adding anything."""
+    global _warned_disk
+    usage = shutil.disk_usage(path)
+    if usage.total == 0:
+        if not _warned_disk:
+            log.warning("%s reports no disk size (a Docker Desktop folder mount?); "
+                        "limiting by MAX_STORAGE_GB only, so keep it below your free space", path)
+            _warned_disk = True
+        return None
+    return usage.free
 
 
 def make_dirs(*paths: str) -> None:
