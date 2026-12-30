@@ -3,3 +3,12 @@ __pycache__/
 *.pyc
 .pytest_cache/
 /data/
+
+# Runtime data, in case DATA_DIR points at this folder by mistake
+/library/
+/qbit-config/
+/controller-data/
+/torznab-data/
+/allocator-state/
+/gluetun/servers.json
+/gluetun/forwarded_port
