@@ -133,6 +133,8 @@ services:
     container_name: alexandria-torznab
     environment:
       - API_KEY=${TORZNAB_API_KEY:?set TORZNAB_API_KEY in .env}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
       - REFRESH_HOURS=${TORZNAB_REFRESH_HOURS:-168}
       - IA_MAX_ITEMS=${TORZNAB_IA_MAX_ITEMS:-10000}
       - TZ=${TZ:-America/Los_Angeles}
