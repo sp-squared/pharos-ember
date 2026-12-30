@@ -19,7 +19,7 @@ python seed-kits\seedkit.py fetch --env-file .env --dry-run   # list the links, 
 python seed-kits\seedkit.py all --env-file .env
 ```
 
-`all` does four things:
+`all` does five things:
 
 1. **fetch:** downloads the 25 works into
    `DATA_DIR/library/complete/alexandria-seed-v1`, which qBittorrent sees as
@@ -38,8 +38,14 @@ python seed-kits\seedkit.py all --env-file .env
    `archive-seed` with the `alexandria-keep` tag. qBittorrent checks the files,
    finds them complete and seeds. The controller lists it as pinned, so it is
    never stopped or removed.
+5. **ipfs:** adds the kit to the node's Kubo (IPFS), pinned, by reference to
+   the files (no second copy), checks Kubo's CIDs against its own, and writes
+   the kit folder's CID to `DATA_DIR/library/complete/alexandria-seed-v1.ipfs.json`.
+   Each work's CID is in `about/catalog.json` already. If Kubo isn't running,
+   the torrent is still fine: start it and run `seedkit.py ipfs --env-file .env`.
+   See `ipfs/README.md`. `--no-ipfs` skips this step.
 
-Each step also runs on its own: `fetch`, `manifest`, `verify`, `torrent`, `seed`.
+Each step also runs on its own: `fetch`, `manifest`, `verify`, `torrent`, `seed`, `ipfs`.
 If one link fails, `fetch` names the work and changes nothing else; run it
 again later, or give a link with `--url 14=https://...`.
 
@@ -67,6 +73,14 @@ months later gives slightly different bytes and a different infohash. The
 kit's identity is the first build's manifest and torrent: other nodes should
 join with the magnet link (or the `.torrent`) rather than build their own copy.
 To pin it on another node, add the magnet to `feeds.txt` as a `keep` line.
+The IPFS addresses work the same way: anyone can open a work at
+`ipfs://<cid>` from `about/catalog.json`, and another node with Kubo can pin
+the whole kit with `ipfs pin add <folder cid>` from `alexandria-seed-v1.ipfs.json`.
+
+If you built the kit with the seedkit.py from before IPFS, run `fetch` again:
+it downloads nothing and rewrites `about/` with the CIDs. That changes the
+torrent (it covers `about/`), so run `torrent` and `seed` too, and remove the
+old torrent in the WebUI (keep the files); `seed` names it.
 
 ## Licenses
 
@@ -84,4 +98,8 @@ To pin it on another node, add the magnet to `feeds.txt` as a `keep` line.
 ```sh
 python -m pytest seed-kits/tests -q
 SEEDKIT_LIBTORRENT=1 python -m pytest seed-kits/tests -q   # also checks the torrent with libtorrent
+SEEDKIT_KUBO=http://127.0.0.1:5001 python -m pytest seed-kits/tests -q   # also pins a test kit in a running Kubo
 ```
+
+The IPFS tests check the CIDs `seedkit.py` computes against ones Kubo 0.43.2
+gave for the same files, including trees several levels deep.

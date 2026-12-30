@@ -7,11 +7,12 @@
 #   - names the tunnel tun0, which port-sync binds qBittorrent to
 #   - provider port forwarding: Gluetun writes the forwarded port to a file,
 #     and port-sync sets qBittorrent's listening port to it
-#   - publishes 8080 (qBittorrent WebUI). The Torznab indexer (9090) is
-#     off the VPN and publishes its own port.
+#   - publishes 8080 (qBittorrent WebUI), 5001 (Kubo API and WebUI) and 8082
+#     (IPFS gateway). The Torznab indexer (9090) is off the VPN and
+#     publishes its own port.
 #     Behind a VPN, peers reach you through the forwarded port inside the
 #     tunnel, so 6881 on your own router does nothing and isn't published.
-#   - restarts qBittorrent and the controller whenever Compose recreates
+#   - restarts qBittorrent, the controller and Kubo whenever Compose recreates
 #     Gluetun, because they lose their network when it goes away
 #
 # Run from the node's top folder:
@@ -37,6 +38,8 @@ services:
       - ${DATA_DIR:?set DATA_DIR in .env}/gluetun:/gluetun
     ports: !override
       - "${WEBUI_BIND:-127.0.0.1}:8080:8080"          # qBittorrent WebUI
+      - "127.0.0.1:5001:5001"                         # Kubo API and WebUI: full control, keep it local
+      - "${IPFS_GATEWAY_BIND:-127.0.0.1}:8082:8082"   # IPFS gateway
     # The image has its own healthcheck: healthy once the tunnel is up.
 
   qbittorrent:
@@ -46,6 +49,12 @@ services:
         restart: true
 
   archive-controller:
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  ipfs:
     depends_on:
       gluetun:
         condition: service_healthy

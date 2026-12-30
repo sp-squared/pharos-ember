@@ -219,3 +219,88 @@ def test_libtorrent_accepts_and_finds_every_piece(server, kitfile, tmp_path, mon
                                                            lt.torrent_status.checking_resume_data):
         time.sleep(0.2)
     assert h.status().progress < 1.0
+
+
+# ------------------------------------------------------------------ IPFS
+
+def vector_kit(tmp_path):
+    """Files whose CIDs were taken from Kubo 0.43.2's `ipfs add -r --only-hash
+    --cid-version=1 --chunker=size-1048576 --max-file-links=1024` (unixfs-v1-2025)."""
+    folder = tmp_path / "kit"
+    (folder / "about").mkdir(parents=True)
+    (folder / "one.pdf").write_bytes(bytes(range(256)) * 1200)                 # one chunk
+    (folder / "two.epub").write_bytes((b"pharos-ember " * 300000)[:3670123])   # four chunks
+    (folder / "about" / "catalog.json").write_bytes(b'{"kit": "vec"}\n')
+    (folder / "MANIFEST.sha256").write_bytes(b"m\n")
+    kit = {"kit": "kit", "works": [{"file": "one.pdf"}, {"file": "two.epub"}]}
+    return folder, kit
+
+
+def test_ipfs_cids_match_kubo(tmp_path):
+    folder, kit = vector_kit(tmp_path)
+    assert seedkit.ipfs_tree(folder, kit) == {
+        "": "bafybeialmw5yvq3nafq3iz2r3pmvzfgfr43xwmh3z6mbnx2hoc6qlqcjym",
+        "about": "bafybeiax5zxrq4s6hznf6fmuvzzmnpbksgda5ptcaxqj6wdbwytha3u2cu",
+        "about/catalog.json": "bafkreidrzze5si4mkdvtpylcnwqh76giyt5k3txleaesafe4thlyo5tjo4",
+        "one.pdf": "bafkreifh3cebkiolwhsklsuwagmmped3ivrfwootu6ugg2h4rnhmvuaqcq",
+        "two.epub": "bafybeigcltpu7ad63onrlig627mtct4im24hthuhrq37zmjjxx336d63pa",
+        "MANIFEST.sha256": cid_of(b"m\n"),
+    }
+
+
+def cid_of(data: bytes) -> str:
+    return seedkit.cid_text(seedkit._cid(seedkit._RAW, data))
+
+
+def test_ipfs_deep_trees_match_kubo(tmp_path, monkeypatch):
+    # 1 KiB chunks and 4 links a node give trees up to six levels deep
+    # (Kubo: --chunker=size-1024 --max-file-links=4)
+    monkeypatch.setattr(seedkit, "IPFS_CHUNK", 1024)
+    monkeypatch.setattr(seedkit, "IPFS_MAX_LINKS", 4)
+    folder, kit = vector_kit(tmp_path)
+    cids = seedkit.ipfs_tree(folder, kit)
+    assert cids["one.pdf"] == "bafybeic6mkkkayoov2veplhworwoxwx33lwn3qobdweev2zxxjggkruk6i"
+    assert cids["two.epub"] == "bafybeibppmbk4wwy2rhtufmrcngale4s5urvlbmuu5szeimhwtrnkndcva"
+    assert cids[""] == "bafybeibp4wk7apxcxe7uvoau6gq2egx32etq5x3prgag4zhctpuypdionu"
+
+
+def test_catalog_lists_each_works_cid(server, kitfile, tmp_path, monkeypatch):
+    base, _ = server
+    out = tmp_path / "test-seed"
+    assert run_fetch(base, kitfile, out, monkeypatch) == 0
+    cat = json.loads((out / "about" / "catalog.json").read_text())
+    kit = seedkit.load_kit(kitfile)
+    tree = seedkit.ipfs_tree(out, kit)
+    assert [w["ipfs"] for w in cat["works"]] == [tree[w["file"]] for w in cat["works"]]
+    assert cat["ipfs"]["profile"] == "unixfs-v1-2025"
+
+
+def test_ipfs_without_kubo_explains(server, kitfile, tmp_path, monkeypatch, capsys):
+    base, _ = server
+    out = tmp_path / "test-seed"
+    assert run_fetch(base, kitfile, out, monkeypatch) == 0
+    rc = seedkit.main(["ipfs", "--kit", str(kitfile), "--out", str(out), "--ipfs-copy",
+                       "--ipfs-api", "http://127.0.0.1:9"])
+    assert rc == 1
+    assert "docker compose up -d ipfs" in capsys.readouterr().out
+
+
+KUBO = os.environ.get("SEEDKIT_KUBO")  # e.g. http://127.0.0.1:5001
+
+
+@pytest.mark.skipif(not KUBO, reason="set SEEDKIT_KUBO to a running Kubo's API")
+def test_kubo_pins_the_kit_with_the_same_cids(server, kitfile, tmp_path, monkeypatch):
+    base, _ = server
+    out = tmp_path / "test-seed"
+    assert run_fetch(base, kitfile, out, monkeypatch) == 0
+    assert seedkit.main(["ipfs", "--kit", str(kitfile), "--out", str(out), "--ipfs-copy",
+                         "--ipfs-api", KUBO]) == 0
+    side = json.loads((tmp_path / "test-seed.ipfs.json").read_text())
+    kubo = seedkit.Kubo(KUBO)
+    pins = kubo.call("pin/ls", [side["cid"]], {"type": "recursive"})
+    assert side["cid"] in pins[0]["Keys"]
+    stat = kubo.call("files/stat", ["/pharos-ember/test-seed"])
+    assert stat[0]["Hash"] == side["cid"]
+    # a second run replaces the Files entry without error
+    assert seedkit.main(["ipfs", "--kit", str(kitfile), "--out", str(out), "--ipfs-copy",
+                         "--ipfs-api", KUBO]) == 0

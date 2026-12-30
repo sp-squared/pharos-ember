@@ -12,7 +12,9 @@ A seed kit is a folder of openly licensed works described by a JSON file
   torrent   makes a hybrid BitTorrent v1+v2 .torrent of the kit folder
   seed      adds that .torrent to qBittorrent in the archive category, pinned,
             so the node seeds the folder it already has
-  all       fetch, torrent and seed in one go
+  ipfs      adds the kit to the node's Kubo (IPFS), pinned, and writes the
+            kit folder's CID to <kit>.ipfs.json beside the folder
+  all       fetch, torrent, seed and ipfs in one go
 
 MANIFEST.sha256 is byte for byte what this pipeline gives, run in the kit folder:
 
@@ -24,6 +26,7 @@ Run `python seedkit.py --help` or see README.md.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.cookiejar
 import json
@@ -401,10 +404,14 @@ def write_about(folder: Path, kit: dict, used: dict, previous: dict) -> None:
             "retrieved": prev.get("retrieved", today) if same else today,
             "license": w["license"], "license_name": lic["name"], "license_url": lic["url"],
             "bytes": path.stat().st_size, "sha256": digest,
+            "ipfs": cid_text(ipfs_file(path)[0]),
             **({"notes": w["notes"]} if w.get("notes") else {}),
         })
     catalog = {"kit": kit["kit"], "title": kit["title"], "description": kit["description"],
-               "works": works, "licenses": kit["licenses"]}
+               "works": works, "licenses": kit["licenses"],
+               "ipfs": {"profile": IPFS_PROFILE, "settings": IPFS_SETTINGS,
+                        "folder": f"The kit folder's own CID is in {kit['kit']}.ipfs.json beside "
+                                  "the folder: a folder can't hold its own address."}}
     _write_text(about / "catalog.json", json.dumps(catalog, indent=2, ensure_ascii=False) + "\n")
     _write_text(about / "CATALOG.md", catalog_md(kit, works))
     _write_text(about / "LICENSES.md", licenses_md(kit, works))
@@ -419,7 +426,8 @@ def catalog_md(kit: dict, works: list[dict]) -> str:
     out = [f"# {kit['title']} ({kit['kit']})", "", kit["description"], "",
            f"Check the files with `sha256sum -c {MANIFEST}` in the kit folder, or",
            "`python seedkit.py verify --out <kit folder>`. `catalog.json` has the same",
-           "information for programs. License terms are in `LICENSES.md`.", ""]
+           "information for programs, plus each work's IPFS address (CID): open one at",
+           "`ipfs://<cid>` or through any IPFS gateway. License terms are in `LICENSES.md`.", ""]
     section = None
     for w in works:
         if w["section"] != section:
@@ -701,6 +709,10 @@ def seed(args, kit: dict, torrent_path: Path, env: dict) -> bool:
         qb.call("torrents/setCategory", {"hashes": h, "category": category})
         qb.call("torrents/addTags", {"hashes": h, "tags": ",".join(tags)})
     else:
+        older = [t for t in qb.info() if t.get("name") == kit["kit"]]
+        for t in older:
+            say(f"qBittorrent also has an older torrent of {kit['kit']} ({t.get('hash')}). Its about/\n"
+                "files no longer match the folder: remove it in the WebUI and keep the files.")
         fields = {"savepath": args.save_path, "category": category, "tags": ",".join(tags),
                   "autoTMM": "false", "contentLayout": "Original", "skip_checking": "false",
                   "stopped": "false", "paused": "false"}
@@ -733,11 +745,270 @@ def seed(args, kit: dict, torrent_path: Path, env: dict) -> bool:
     return False
 
 
+# --------------------------------------------------------------------- IPFS
+
+# UnixFS import settings of the unixfs-v1-2025 profile (IPIP-499), given to
+# Kubo explicitly so every node gets the same CIDs for the same files,
+# whatever its own defaults. ipfs_file() and ipfs_tree() compute them here,
+# without Kubo, so catalog.json can list them before anything is added.
+IPFS_PROFILE = "unixfs-v1-2025"
+IPFS_CHUNK = 1024 * 1024
+IPFS_MAX_LINKS = 1024
+IPFS_SETTINGS = {"cid-version": 1, "raw-leaves": True, "hash": "sha2-256",
+                 "chunker": f"size-{IPFS_CHUNK}", "max-file-links": IPFS_MAX_LINKS,
+                 "layout": "balanced"}
+IPFS_MFS_DIR = "/pharos-ember"
+_RAW, _DAG_PB = 0x55, 0x70
+
+
+def _uvarint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _pb_int(field: int, n: int) -> bytes:
+    return _uvarint(field << 3) + _uvarint(n)
+
+
+def _pb_bytes(field: int, data: bytes) -> bytes:
+    return _uvarint(field << 3 | 2) + _uvarint(len(data)) + data
+
+
+def _cid(codec: int, block: bytes) -> bytes:
+    """Binary CIDv1 with a sha2-256 multihash."""
+    return b"\x01" + _uvarint(codec) + b"\x12\x20" + hashlib.sha256(block).digest()
+
+
+def cid_text(cid: bytes) -> str:
+    """A CIDv1 in base32, the 'bafy...' form Kubo prints."""
+    return "b" + base64.b32encode(cid).decode("ascii").lower().rstrip("=")
+
+
+def _pb_node(links: list[tuple[bytes, str, int]], data: bytes) -> bytes:
+    """A dag-pb block: links (field 2) first, then data (field 1)."""
+    out = b"".join(_pb_bytes(2, _pb_bytes(1, cid) + _pb_bytes(2, name.encode("utf-8")) + _pb_int(3, size))
+                   for cid, name, size in links)
+    return out + _pb_bytes(1, data)
+
+
+def ipfs_file(path: Path) -> tuple[bytes, int]:
+    """(CID, DAG size) of one file: raw 1 MiB leaves under a balanced tree of
+    dag-pb nodes with up to 1024 links each. A file of one chunk is its leaf."""
+    level = []  # (cid, dag size, file bytes)
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(IPFS_CHUNK), b""):
+            level.append((_cid(_RAW, chunk), len(chunk), len(chunk)))
+    if not level:
+        raise KitError(f"{path.name} is empty; seed kits have no empty files")
+    if len(level) == 1:
+        return level[0][0], level[0][1]
+    while len(level) > 1:
+        up = []
+        for i in range(0, len(level), IPFS_MAX_LINKS):
+            group = level[i:i + IPFS_MAX_LINKS]
+            size = sum(g[2] for g in group)
+            data = _pb_int(1, 2) + _pb_int(3, size) + b"".join(_pb_int(4, g[2]) for g in group)
+            node = _pb_node([(g[0], "", g[1]) for g in group], data)
+            up.append((_cid(_DAG_PB, node), len(node) + sum(g[1] for g in group), size))
+        level = up
+    return level[0][0], level[0][1]
+
+
+def _ipfs_dir(entries: dict[str, tuple[bytes, int]]) -> tuple[bytes, int]:
+    names = sorted(entries, key=lambda n: n.encode("utf-8"))
+    node = _pb_node([(entries[n][0], n, entries[n][1]) for n in names], _pb_int(1, 1))
+    return _cid(_DAG_PB, node), len(node) + sum(entries[n][1] for n in names)
+
+
+def ipfs_tree(folder: Path, kit: dict) -> dict[str, str]:
+    """CID of every file and folder of the kit, keyed by path inside the kit
+    ('' is the kit folder itself). The files are the torrent's files."""
+    found: dict[str, tuple[bytes, int]] = {f: ipfs_file(folder / f) for f in kit_files(folder, kit)}
+    dirs = sorted({str(Path(f).parent).replace("\\", "/") for f in found} - {"."},
+                  key=lambda d: -d.count("/"))
+    for d in dirs + [""]:
+        prefix = d + "/" if d else ""
+        kids = {p[len(prefix):]: v for p, v in found.items()
+                if p.startswith(prefix) and p != d and "/" not in p[len(prefix):]}
+        found[d] = _ipfs_dir(kids)
+    return {p: cid_text(v[0]) for p, v in found.items()}
+
+
+def ipfs_sidecar(folder: Path, kit: dict) -> Path:
+    """The kit folder's own CID can't be written inside the folder (that would
+    change it), so it goes in <kit>.ipfs.json beside the folder."""
+    return folder.parent / f"{kit['kit']}.ipfs.json"
+
+
+class Kubo:
+    """Just enough of Kubo's RPC API (http://127.0.0.1:5001/api/v0)."""
+
+    def __init__(self, url: str, timeout: float = 3600):
+        self.url, self.timeout = url.rstrip("/"), timeout
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(self, cmd: str, args=(), params: dict | None = None, body=None,
+             headers: dict | None = None) -> list[dict]:
+        query = [("arg", a) for a in args] + [(k, str(v).lower() if isinstance(v, bool) else str(v))
+                                             for k, v in (params or {}).items()]
+        url = f"{self.url}/api/v0/{cmd}" + ("?" + urllib.parse.urlencode(query) if query else "")
+        req = urllib.request.Request(url, data=body if body is not None else b"", method="POST")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                text = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(text).get("Message", text)
+            except ValueError:
+                msg = text
+            raise KitError(f"Kubo {cmd}: {msg.strip()[:300]}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise KuboDown(f"Kubo isn't answering at {self.url} ({exc})") from None
+        out = []
+        for line in text.splitlines():
+            if line.strip():
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("Type") == "error":
+                    raise KitError(f"Kubo {cmd}: {obj.get('Message')}")
+                out.append(obj)
+        return out
+
+
+class KuboDown(KitError):
+    pass
+
+
+def _multipart_kit(folder: Path, kit: dict, files: list[str], abs_base: str | None):
+    """A streamed multipart body in the layout Kubo's `add` reads: the folder,
+    then each subfolder and file under it. With abs_base, each file carries
+    its path as Kubo sees it (the Abspath header) for the filestore."""
+    boundary = "pharosember" + uuid.uuid4().hex
+    root = kit["kit"]
+    parts: list[tuple[bytes, Path | None]] = []
+
+    def head(name: str, ctype: str, extra: str = "") -> bytes:
+        return (f"--{boundary}\r\n{extra}Content-Disposition: form-data; name=\"file\"; "
+                f"filename=\"{urllib.parse.quote(name, safe='')}\"\r\n"
+                f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+
+    seen_dirs = set()
+    parts.append((head(root, "application/x-directory") + b"\r\n", None))
+    for f in files:
+        d = str(Path(f).parent).replace("\\", "/")
+        if d != "." and d not in seen_dirs:
+            seen_dirs.add(d)
+            parts.append((head(f"{root}/{d}", "application/x-directory") + b"\r\n", None))
+        extra = f"Abspath: {abs_base}/{f}\r\n" if abs_base else ""
+        parts.append((head(f"{root}/{f}", "application/octet-stream", extra), folder / f))
+    tail = f"--{boundary}--\r\n".encode()
+    length = len(tail) + sum(len(h) + ((p.stat().st_size + 2) if p else 0) for h, p in parts)
+
+    def stream():
+        for h, p in parts:
+            yield h
+            if p:
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        yield chunk
+                yield b"\r\n"
+        yield tail
+
+    return stream(), length, f"multipart/form-data; boundary={boundary}"
+
+
+def check_catalog_cids(folder: Path, kit: dict, cids: dict[str, str]) -> bool:
+    previous = load_previous_catalog(folder)
+    stale = [w["file"] for w in kit["works"] if previous.get(w["file"], {}).get("ipfs") != cids[w["file"]]]
+    if stale:
+        say(f"about/catalog.json is missing the IPFS address of {len(stale)} works (it was written by\n"
+            "an older seedkit.py). Run `fetch` to rewrite about/ (nothing is downloaded again), then\n"
+            "`torrent` and `seed`, because the torrent covers about/ too.")
+    return not stale
+
+
+def ipfs_add(args, kit: dict, folder: Path, env: dict) -> bool:
+    """Add the kit to Kubo, pinned, check every CID against the ones computed
+    here, link it into Kubo's Files (MFS) and write <kit>.ipfs.json."""
+    files = kit_files(folder, kit)
+    say("computing the kit's IPFS addresses...")
+    cids = ipfs_tree(folder, kit)
+    check_catalog_cids(folder, kit, cids)
+
+    abs_base = None
+    if not args.ipfs_copy:
+        if not env.get("DATA_DIR"):
+            raise KitError("--nocopy needs --env-file (for DATA_DIR) to know where Kubo sees the kit;\n"
+                           "or add --ipfs-copy to let Kubo keep its own copy of the files")
+        library = Path(env["DATA_DIR"]) / "library"
+        try:
+            rel = folder.resolve().relative_to(library.resolve())
+        except ValueError:
+            raise KitError(f"the kit folder {folder} is not under {library}, which is all Kubo can see.\n"
+                           "Move it there, or add --ipfs-copy to let Kubo keep its own copy") from None
+        abs_base = args.ipfs_library.rstrip("/") + "/" + rel.as_posix()
+
+    kubo = Kubo(args.ipfs_api)
+    ver = kubo.call("version")[0].get("Version", "?")
+    say(f"Kubo {ver} at {args.ipfs_api}; adding {kit['kit']} "
+        + ("by reference to the library files (filestore)" if abs_base else "as a copy in Kubo's own store"))
+    body, length, ctype = _multipart_kit(folder, kit, files, abs_base)
+    params = {"cid-version": 1, "raw-leaves": True, "hash": "sha2-256",
+              "chunker": IPFS_SETTINGS["chunker"], "max-file-links": IPFS_MAX_LINKS,
+              "trickle": False, "pin": True, "pin-name": kit["kit"], "nocopy": bool(abs_base),
+              "progress": False, "wrap-with-directory": False}
+    added = kubo.call("add", params=params, body=body,
+                      headers={"Content-Type": ctype, "Content-Length": str(length)})
+    got = {}
+    for obj in added:
+        name = obj.get("Name", "")
+        got["" if name == kit["kit"] else name.split("/", 1)[-1]] = obj.get("Hash")
+    bad = [p for p in cids if got.get(p) != cids[p]]
+    if bad:
+        for p in bad:
+            say(f"  {p or kit['kit'] + '/'}: Kubo {got.get(p)} but expected {cids[p]}")
+        raise KitError("Kubo's addresses don't match the kit's. Nothing was linked into Files; "
+                       f"remove the pin with `ipfs pin rm {got.get('', '')}` if it was made")
+    root = cids[""]
+    try:
+        kubo.call("files/rm", [f"{IPFS_MFS_DIR}/{kit['kit']}"], {"recursive": True, "force": True})
+    except KitError as exc:
+        if "not exist" not in str(exc):
+            raise
+    kubo.call("files/mkdir", [IPFS_MFS_DIR], {"parents": True})
+    kubo.call("files/cp", [f"/ipfs/{root}", f"{IPFS_MFS_DIR}/{kit['kit']}"])
+    # An earlier build of this kit (before about/ changed) is pinned under the
+    # same name; its about/ blocks no longer match the files, so let it go.
+    pins = kubo.call("pin/ls", params={"type": "recursive", "names": True})
+    for cid, info in (pins[0].get("Keys", {}) if pins else {}).items():
+        if info.get("Name") == kit["kit"] and cid != root:
+            kubo.call("pin/rm", [cid])
+            say(f"unpinned an earlier build of {kit['kit']}: {cid}")
+
+    sidecar = ipfs_sidecar(folder, kit)
+    _write_text(sidecar, json.dumps({
+        "kit": kit["kit"], "title": kit["title"], "cid": root, "ipfs_url": f"ipfs://{root}/",
+        "profile": IPFS_PROFILE, "settings": IPFS_SETTINGS,
+        "files": {p: c for p, c in sorted(cids.items()) if p},
+    }, indent=2, ensure_ascii=False) + "\n")
+    say(f"\npinned {kit['kit']} in Kubo (pin name {kit['kit']}, Files {IPFS_MFS_DIR}/{kit['kit']})"
+        f"\n  folder CID {root}\n  ipfs://{root}/"
+        f"\n  local gateway: http://127.0.0.1:8082/ipfs/{root}/"
+        f"\nwrote {sidecar}")
+    return True
+
+
 # --------------------------------------------------------------------- CLI
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["fetch", "manifest", "verify", "torrent", "seed", "all"])
+    ap.add_argument("command", choices=["fetch", "manifest", "verify", "torrent", "seed", "ipfs", "all"])
     ap.add_argument("--kit", default=str(DEFAULT_KIT), help="kit definition (default: %(default)s)")
     ap.add_argument("--env-file", help="Pharos Ember .env: gives DATA_DIR, QBIT_USER, QBIT_PASS, ARCHIVE_CATEGORY")
     ap.add_argument("--out", help="kit folder (default: DATA_DIR/library/complete/<kit> with --env-file, "
@@ -761,6 +1032,12 @@ def main(argv=None) -> int:
     ap.add_argument("--category", help="default: ARCHIVE_CATEGORY from .env, else archive-seed")
     ap.add_argument("--keep-tag", default="alexandria-keep")
     ap.add_argument("--wait", type=float, default=600, help="seconds to wait for qBittorrent's check")
+    ap.add_argument("--ipfs-api", default="http://127.0.0.1:5001", help="Kubo's RPC API (default: %(default)s)")
+    ap.add_argument("--ipfs-library", default="/data/library",
+                    help="DATA_DIR/library as Kubo sees it (default: %(default)s)")
+    ap.add_argument("--ipfs-copy", action="store_true",
+                    help="let Kubo keep its own copy of the files instead of reading them from the library")
+    ap.add_argument("--no-ipfs", action="store_true", help="all: skip pinning the kit in Kubo")
     args = ap.parse_args(argv)
 
     try:
@@ -793,7 +1070,18 @@ def main(argv=None) -> int:
             if not torrent_path.exists():
                 say(f"no {torrent_path}; run `torrent` first")
                 return 1
-            return 0 if seed(args, kit, torrent_path, env) else 1
+            if not seed(args, kit, torrent_path, env):
+                return 1
+        if cmd == "ipfs" or (cmd == "all" and not args.no_ipfs):
+            if cmd == "ipfs" and not verify(folder, kit):
+                return 1
+            say("")
+            try:
+                ipfs_add(args, kit, folder, env)
+            except KuboDown as exc:
+                say(f"{exc}.\nThe torrent is fine. Start Kubo with `docker compose up -d ipfs`, then run\n"
+                    "`python seed-kits\\seedkit.py ipfs --env-file .env`.")
+                return 1
         return 0
     except KitError as exc:
         say(f"error: {exc}")

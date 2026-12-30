@@ -17,3 +17,12 @@ services:
     network_mode: !reset null
     environment:
       - QBIT_URL=http://qbittorrent:8080
+
+  ipfs:
+    network_mode: !reset null
+    depends_on: !reset {}
+    ports:
+      - "127.0.0.1:5001:5001"
+      - "${IPFS_GATEWAY_BIND:-127.0.0.1}:8082:8082"
+      - "4001:4001"
+      - "4001:4001/udp"
