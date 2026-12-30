@@ -60,8 +60,11 @@ services:
       - WEBUI_PORT=8080
       - TORRENTING_PORT=${TORRENT_PORT:-6881}
     volumes:
-      - ${DATA_DIR:?set DATA_DIR in .env}/qbit-config:/config
-      - ${DATA_DIR}/library:/downloads
+      # qBittorrent's own settings live in a Docker volume: on a Windows folder
+      # mount its lock file goes stale and it loops on "LocalPeer: failed to
+      # connect to server". Torrents and books stay in DATA_DIR.
+      - qbit-config:/config
+      - ${DATA_DIR:?set DATA_DIR in .env}/library:/downloads
     healthcheck:
       test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
       interval: 15s
@@ -158,5 +161,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  qbit-config:
   controller-data:
   torznab-data:

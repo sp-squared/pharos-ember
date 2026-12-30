@@ -167,10 +167,10 @@ The example file seeds English ZIMs from the Kiwix catalog and Project
 Gutenberg texts from the Internet Archive. Change `feeds.txt` at any time;
 the controller reads it each cycle.
 
-The controller's state and the Torznab catalog are SQLite databases. They
-live in Docker volumes (`controller-data`, `torznab-data`), not in
-`DATA_DIR`, because SQLite can't write reliably to Docker Desktop's Windows
-folder mounts. `docker compose down` keeps them; `docker compose down -v`
+qBittorrent's settings, the controller's state and the Torznab catalog live
+in Docker volumes (`qbit-config`, `controller-data`, `torznab-data`), not in
+`DATA_DIR`: SQLite and qBittorrent's lock file don't work reliably on Docker
+Desktop's Windows folder mounts. Only torrents and books go to `DATA_DIR`. `docker compose down` keeps them; `docker compose down -v`
 deletes them.
 
 ## Settings (.env)

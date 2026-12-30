@@ -30,7 +30,7 @@ services:
       - WEBUI_PORT=8080
       - TORRENTING_PORT=${TORRENT_PORT:-6881}
     volumes:
-      - ${DATA_DIR:?set DATA_DIR in .env}/qbit-config:/config
+      - qbit-config:/config     # a Docker volume (declare it under top-level volumes:)
       # finished torrents in /downloads/complete, partial ones in
       # /downloads/incomplete (the setup script sets both)
       - ${DATA_DIR}/library:/downloads
