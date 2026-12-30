@@ -13,7 +13,7 @@ open datasets.
 
 ```
 pharos-ember/
-├── docker-compose.yml        gluetun + qbittorrent + archive-controller + kiwix-reader
+├── docker-compose.yml        gluetun + qbittorrent + archive-controller + kiwix-reader + ipfs + torznab
 ├── docker-compose.novpn.yml  test without a VPN account
 ├── .env.example              copy to .env
 ├── feeds.txt                 the sources the controller seeds from
@@ -22,6 +22,7 @@ pharos-ember/
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
 ├── torznab/                  Torznab indexer for Prowlarr over open catalogs (see torznab/README.md)
 ├── seed-kits/                kits of open works this node builds and seeds itself (see seed-kits/README.md)
+├── ipfs/init.sh              Kubo (IPFS) settings, applied at every start (see ipfs/README.md)
 ├── LICENSE                   GNU AGPL-3.0
 └── controller/               the automation controller (Python)
     ├── Dockerfile
@@ -39,10 +40,11 @@ pharos-ember/
 
 | Service | What it does | Network |
 |---|---|---|
-| `gluetun` | VPN gateway (WireGuard). Publishes the WebUI (8080). Peers reach you through the VPN's forwarded port, not your router. | its own |
+| `gluetun` | VPN gateway (WireGuard). Publishes the WebUI (8080) and Kubo's API (5001) and gateway (8082). Peers reach you through the VPN's forwarded port, not your router. | its own |
 | `port-sync` | Keeps qBittorrent bound to the tunnel and listening on the port your VPN forwards. | through `gluetun` |
 | `qbittorrent` | Downloads and seeds. Unfinished files stay in `library/incomplete`, finished ones go to `library/complete`. | through `gluetun`: no VPN, no traffic |
 | `archive-controller` | Every hour: reads `feeds.txt`, asks trackers how many seeders each torrent has, adds the rarest ones until `MAX_STORAGE_GB` is used, and keeps a Kiwix `library.xml` of finished books. Only touches torrents in its own `archive-seed` category. | through `gluetun` |
+| `ipfs` | Kubo (IPFS). Pins the seed kits so each book also has a permanent content address (CID), served at http://localhost:8082/ipfs/&lt;cid&gt; and by any IPFS gateway. WebUI at http://localhost:5001/webui. See `ipfs/README.md`. | through `gluetun` |
 | `kiwix-reader` | Serves the finished `.zim` books at http://localhost:8081 and restarts kiwix-serve within a minute when books are added or removed (`kiwix/reader.sh`). | normal |
 | `torznab` | A Torznab indexer at http://localhost:9090 for Prowlarr, built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN. | normal |
 
@@ -191,6 +193,8 @@ deletes them.
 | `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine |
 | `TORRENT_PORT` | 6881 | BitTorrent port |
 | `WEBUI_BIND`, `READER_BIND` | 127.0.0.1 | set to 0.0.0.0 to open the WebUI or reader to your LAN |
+| `IPFS_GATEWAY_BIND` | 127.0.0.1 | same for the IPFS gateway (Kubo's API always stays on 127.0.0.1) |
+| `IPFS_MAX_MEMORY`, `IPFS_GOMEMLIMIT` | 512MB, 900MiB | Kubo's memory for peer connections, and its overall soft limit (the container has 1 GB) |
 
 The controller also sets a few qBittorrent options at start (unfinished files
 in `incomplete/`, space claimed up front, no limit on seeding torrents, share
@@ -203,6 +207,7 @@ pip install requests defusedxml libzim pytest
 (cd controller && python -m pytest -q)        # 48 tests
 (cd torznab && python -m pytest -q)           # 21 tests
 python -m unittest discover -s qbittorrent/tests
+python -m pytest seed-kits/tests -q
 ```
 
 ## What has been tested
@@ -220,6 +225,12 @@ python -m unittest discover -s qbittorrent/tests
 - `kiwix/reader.sh` with kiwix-serve 3.5 served a book (with a space in its
   file name), picked up a second one within its check interval, and waits
   quietly while there are no books; its syntax also passes BusyBox `sh`.
+- Kubo 0.43.2 (`ipfs/kubo:release`) in a network shared with qBittorrent
+  5.3.2, as under Gluetun (a stand-in owned the network, since there was no
+  VPN account): both started, `seedkit.py all` built, seeded and pinned a test
+  kit by filestore, the CIDs it computed matched Kubo's for every file and
+  folder, and the gateway on 8082 served the files byte for byte. The
+  Gluetun route itself is not tested with Kubo.
 - On Windows 11 with Docker Desktop: Gluetun (Mullvad) connected, qBittorrent
   left through the VPN, the setup script configured qBittorrent, and the
   Torznab catalog imported Gutenberg and Kiwix (82,000+ items).

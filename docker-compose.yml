@@ -5,6 +5,8 @@
 #   qBittorrent WebUI  http://localhost:8080   (published by gluetun)
 #   Kiwix reader       http://localhost:8081
 #   Torznab indexer    http://localhost:9090   (add to Prowlarr, see torznab/README.md)
+#   IPFS WebUI         http://localhost:5001/webui   (Kubo, published by gluetun)
+#   IPFS gateway       http://localhost:8082/ipfs/<cid>
 #
 # .env sets COMPOSE_FILE, so `docker compose up -d` also loads
 # gluetun/docker-compose.gluetun.yml (VPN keys, port forwarding, port-sync).
@@ -32,6 +34,8 @@ services:
     # published here and nowhere else.
     ports:
       - "${WEBUI_BIND:-127.0.0.1}:8080:8080"          # qBittorrent WebUI
+      - "127.0.0.1:5001:5001"                         # Kubo API and WebUI: full control, keep it local
+      - "${IPFS_GATEWAY_BIND:-127.0.0.1}:8082:8082"   # IPFS gateway
       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}"
       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}/udp"
     # Gluetun's own check, with time to connect: a WireGuard tunnel can take a
@@ -137,6 +141,39 @@ services:
           memory: 512M
     restart: unless-stopped
 
+  ipfs:
+    # Kubo (IPFS). Pins the seed kits, so each book also has a permanent
+    # content address (CID) that any IPFS node or gateway can serve, with no
+    # torrent client. Torrents stay the way nodes copy whole kits. See
+    # ipfs/README.md.
+    image: ipfs/kubo:release
+    container_name: alexandria-ipfs
+    network_mode: "service:gluetun"                  # peers see the VPN's address; no VPN, no traffic
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      # First start only: don't dial or announce private (LAN, Docker, VPN
+      # tunnel) addresses.
+      - IPFS_PROFILE=server
+      - IPFS_MAX_MEMORY=${IPFS_MAX_MEMORY:-512MB}
+      - GOMEMLIMIT=${IPFS_GOMEMLIMIT:-900MiB}
+      - TZ=${TZ:-America/Los_Angeles}
+    volumes:
+      # Kubo's own store (keys, settings, block index) lives in a Docker
+      # volume, like qBittorrent's: its datastore locks fail on Docker
+      # Desktop's Windows folder mounts. It stays small, because...
+      - ipfs-repo:/data/ipfs
+      # ...kits are added by reference (filestore): Kubo reads their blocks
+      # from the library files, read-only, and keeps no second copy.
+      - ${DATA_DIR}/library:/data/library:ro
+      - ./ipfs/init.sh:/container-init.d/050-pharos-ember.sh:ro
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    restart: unless-stopped
+
   torznab:
     # Catalog of open collections served as a Torznab indexer for Prowlarr.
     # It only reads public catalogs over HTTPS, so it stays off the VPN.
@@ -161,6 +198,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  ipfs-repo:
   qbit-config:
   controller-data:
   torznab-data:
