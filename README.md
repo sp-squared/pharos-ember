@@ -74,9 +74,7 @@ sudo mkdir -p /mnt/external-drive/alexandria
 sudo chown "$(id -u):$(id -g)" /mnt/external-drive/alexandria
 ```
 
-Keep `DATA_DIR=/mnt/external-drive/alexandria`, and create the indexer's
-folder so its container (user 1000) can write to it:
-`mkdir -p /mnt/external-drive/alexandria/torznab`. Make sure the drive is
+Keep `DATA_DIR=/mnt/external-drive/alexandria`. Make sure the drive is
 mounted before Docker starts (an `/etc/fstab` entry with `nofail`), or the
 containers will write into the empty mount point on your system disk.
 
@@ -164,6 +162,12 @@ One source per line; `#` starts a comment; `keep ` in front pins a line.
 The example file seeds English ZIMs from the Kiwix catalog and Project
 Gutenberg texts from the Internet Archive. Change `feeds.txt` at any time;
 the controller reads it each cycle.
+
+The controller's state and the Torznab catalog are SQLite databases. They
+live in Docker volumes (`controller-data`, `torznab-data`), not in
+`DATA_DIR`, because SQLite can't write reliably to Docker Desktop's Windows
+folder mounts. `docker compose down` keeps them; `docker compose down -v`
+deletes them.
 
 ## Settings (.env)
 

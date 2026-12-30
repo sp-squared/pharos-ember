@@ -44,7 +44,7 @@ to the folder that holds `docker-compose.yml`):
       - IA_MAX_ITEMS=${TORZNAB_IA_MAX_ITEMS:-10000}
       - TZ=${TZ:-America/Los_Angeles}
     volumes:
-      - ${DATA_DIR}/torznab:/data
+      - torznab-data:/data      # a Docker volume, declared under top-level volumes:
       - ./torznab/sources.txt:/config/sources.txt:ro
     ports:
       - "${TORZNAB_BIND:-127.0.0.1}:9090:9090"
@@ -62,8 +62,10 @@ TORZNAB_API_KEY=pick-a-long-random-string
 TORZNAB_BIND=127.0.0.1   # 0.0.0.0 if Prowlarr runs on another machine
 ```
 
-Before the first start, create the data folder so the container (user 1000)
-can write to it: `mkdir -p $DATA_DIR/torznab`.
+The catalog is a SQLite database in the `torznab-data` Docker volume. A
+Windows folder mount doesn't work for it (SQLite reports "database or disk is
+full"). The container fixes the owner of /data at start, then runs as
+PUID/PGID (default 1000).
 
 The indexer only fetches catalogs and EPUBs over plain HTTPS, so it doesn't
 need the VPN. With `docker-compose.vpn.yml` it can stay on the normal network.

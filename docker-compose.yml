@@ -99,7 +99,9 @@ services:
       - TZ=${TZ:-America/Los_Angeles}
     volumes:
       - ${DATA_DIR}/library:/downloads
-      - ${DATA_DIR}/controller-data:/data
+      # SQLite state lives in a Docker volume, not in DATA_DIR: SQLite's WAL mode
+      # fails on Docker Desktop's Windows folder mounts ("database or disk is full").
+      - controller-data:/data
       - ./feeds.txt:/config/feeds.txt:ro
     deploy:
       resources:
@@ -139,7 +141,7 @@ services:
       - IA_MAX_ITEMS=${TORZNAB_IA_MAX_ITEMS:-10000}
       - TZ=${TZ:-America/Los_Angeles}
     volumes:
-      - ${DATA_DIR}/torznab:/data
+      - torznab-data:/data                         # SQLite catalog; see archive-controller
       - ./torznab/sources.txt:/config/sources.txt:ro
     ports:
       - "${TORZNAB_BIND:-127.0.0.1}:9090:9090"
@@ -148,3 +150,7 @@ services:
         limits:
           memory: 384M
     restart: unless-stopped
+
+volumes:
+  controller-data:
+  torznab-data:
