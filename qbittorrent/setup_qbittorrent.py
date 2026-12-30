@@ -31,6 +31,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import sys
 import urllib.error
 import urllib.parse
@@ -185,14 +186,24 @@ class Client:
 
 
 # --------------------------------------------------------------------- steps
-def temp_password_from_docker(container: str) -> str:
-    try:
-        out = subprocess.run(["docker", "logs", container], capture_output=True,
-                             text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    found = TEMP_PASS_RE.findall((out.stdout or "") + (out.stderr or ""))
-    return found[-1] if found else ""        # newest start wins
+def temp_password_from_docker(container: str, wait_seconds: int = 60) -> str:
+    """Read the first-start password from `docker logs`. A container that has
+    only just started may not have printed it yet, so keep looking a while."""
+    deadline = time.time() + wait_seconds
+    while True:
+        try:
+            # The logs hold emoji and box drawing; on Windows the default
+            # code page (cp1252) can't decode them, so read them as UTF-8.
+            out = subprocess.run(["docker", "logs", container], capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        found = TEMP_PASS_RE.findall((out.stdout or "") + (out.stderr or ""))
+        if found:
+            return found[-1]                 # newest start wins
+        if time.time() >= deadline:
+            return ""
+        time.sleep(3)
 
 
 def log_in(qb: Client, cfg: dict, check: bool, say) -> bool:

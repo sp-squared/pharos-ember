@@ -23,11 +23,17 @@ trap 'rm -f "$JAR" "$PREFS"' EXIT
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') port-sync: $*"; }
 
 login() {
+  # qBittorrent 5.2+ answers 204 (ok) or 401; older versions 200 "Ok." / "Fails."
   out=$(curl -sS --max-time 10 -c "$JAR" -H "Referer: $QBIT_URL" \
+        -w ' HTTP%{http_code}' \
         --data-urlencode "username=$QBIT_USER" \
         --data-urlencode "password=$QBIT_PASS" \
         "$QBIT_URL/api/v2/auth/login" 2>&1) || return 1
-  case "$out" in Ok*) return 0 ;; *) log "login refused: $out"; return 1 ;; esac
+  case "$out" in
+    *Fails*) log "login refused: $out"; return 1 ;;
+    *HTTP200|*HTTP204) return 0 ;;
+    *) log "login refused: $out"; return 1 ;;
+  esac
 }
 
 get_prefs() {
