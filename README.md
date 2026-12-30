@@ -19,6 +19,7 @@ pharos-ember/
 ├── feeds.txt                 the sources the controller seeds from
 ├── gluetun/                  VPN layer: keys, port forwarding, port-sync, optional Tailscale (see gluetun/NOTES.md)
 ├── qbittorrent/              one-time setup script for qBittorrent (see qbittorrent/README.md)
+├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
 ├── torznab/                  Torznab indexer for Prowlarr over open catalogs (see torznab/README.md)
 ├── LICENSE                   GNU AGPL-3.0
 └── controller/               the automation controller (Python)
@@ -29,7 +30,7 @@ pharos-ember/
     ├── qbit.py               qBittorrent Web API client
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
-    ├── kiwix_library.py      writes library.xml for the reader
+    ├── kiwix_library.py      writes library.xml (for Kiwix apps that still read it)
     └── tests/                unit tests (pytest)
 ```
 
@@ -40,14 +41,17 @@ pharos-ember/
 | `gluetun` | VPN gateway (WireGuard). Publishes the WebUI (8080). Peers reach you through the VPN's forwarded port, not your router. | its own |
 | `port-sync` | Keeps qBittorrent bound to the tunnel and listening on the port your VPN forwards. | through `gluetun` |
 | `qbittorrent` | Downloads and seeds. Unfinished files stay in `library/incomplete`, finished ones go to `library/complete`. | through `gluetun`: no VPN, no traffic |
-| `archive-controller` | Every hour: reads `feeds.txt`, asks trackers how many seeders each torrent has, adds the rarest ones until `MAX_STORAGE_GB` is used, and rewrites the Kiwix `library.xml`. Only touches torrents in its own `archive-seed` category. | through `gluetun` |
-| `kiwix-reader` | Serves the finished `.zim` books at http://localhost:8081 and reloads `library.xml` when it changes. | normal |
+| `archive-controller` | Every hour: reads `feeds.txt`, asks trackers how many seeders each torrent has, adds the rarest ones until `MAX_STORAGE_GB` is used, and keeps a Kiwix `library.xml` of finished books. Only touches torrents in its own `archive-seed` category. | through `gluetun` |
+| `kiwix-reader` | Serves the finished `.zim` books at http://localhost:8081 and restarts kiwix-serve within a minute when books are added or removed (`kiwix/reader.sh`). | normal |
 | `torznab` | A Torznab indexer at http://localhost:9090 for Prowlarr, built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN. | normal |
 
-Why the reader uses a library file and not `*.zim`: kiwix-serve only reads
-the `*.zim` list once at start, so new books never appeared without a
-restart, and it could pick up half-downloaded files. Now the controller lists
-only finished books, and `--monitorLibrary` reloads them.
+Why the reader runs a script and not `kiwix-serve *.zim`: kiwix-serve reads
+its list of books once at start, so new books never appeared without a
+restart, and it could pick up half-downloaded files. `kiwix/reader.sh` serves
+only `library/complete` (qBittorrent keeps partial files in `incomplete/`)
+and restarts kiwix-serve when that set of books changes. It passes the files
+directly, which works on kiwix-serve 3.x and 4.x; 4.0 dropped the old
+`library.xml` format that `--library` used to read.
 
 Seeding rules: share limits (ratio, seeding time) are off, so nothing stops
 seeding on its own, and by default the controller never deletes anything. A
@@ -212,9 +216,12 @@ python -m unittest discover -s qbittorrent/tests
   the controller logged in, read an RSS feed, added two torrents into the
   right folders and category, the finished ZIM seeded at 100 %, and
   `library.xml` listed it.
-- kiwix-serve 3.5 with `--library --monitorLibrary` loaded that library,
-  served the book, picked up a second book without a restart, and started
-  fine with an empty library.
+- `kiwix/reader.sh` with kiwix-serve 3.5 served a book (with a space in its
+  file name), picked up a second one within its check interval, and waits
+  quietly while there are no books; its syntax also passes BusyBox `sh`.
+- On Windows 11 with Docker Desktop: Gluetun (Mullvad) connected, qBittorrent
+  left through the VPN, the setup script configured qBittorrent, and the
+  Torznab catalog imported Gutenberg and Kiwix (82,000+ items).
 
 Not tested yet: the Gluetun VPN route (needs a VPN account), the
 `ghcr.io/kiwix/kiwix-serve` image itself (the test used kiwix-serve 3.5

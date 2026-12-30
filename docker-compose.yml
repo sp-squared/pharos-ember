@@ -117,9 +117,15 @@ services:
         condition: service_healthy                   # library.xml exists
     volumes:
       - ${DATA_DIR}/library:/data:ro
-    # Read the library file the controller keeps and reload it when it changes,
-    # instead of "*.zim" (which misses new books and can hit partial files).
-    command: ["--library", "--monitorLibrary", "/data/library.xml"]
+      - ./kiwix/reader.sh:/reader.sh:ro
+    # Serves every finished book in library/complete and restarts kiwix-serve
+    # when books are added or removed. Partial downloads stay in incomplete/,
+    # so the reader never sees them. (kiwix-serve 4.0 no longer reads the old
+    # library.xml format, so the reader doesn't use it.)
+    entrypoint: ["/bin/sh", "/reader.sh"]
+    environment:
+      - ZIM_DIR=/data/complete
+      - CHECK_SECONDS=60
     ports:
       - "${READER_BIND:-127.0.0.1}:8081:8080"
     deploy:
