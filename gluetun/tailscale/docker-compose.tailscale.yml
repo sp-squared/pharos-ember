@@ -1,0 +1,32 @@
+# Optional: reach the node from your own devices over Tailscale, without
+# opening any port on your router and without touching the VPN.
+#
+#   docker compose -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
+#                  -f gluetun/tailscale/docker-compose.tailscale.yml up -d
+#
+# Then, from any device signed in to your tailnet:
+#   https://alexandria.<your-tailnet>.ts.net        qBittorrent WebUI
+#   https://alexandria.<your-tailnet>.ts.net:8443   Kiwix reader
+#
+# This container is NOT on Gluetun's network. It sits on the normal Compose
+# network and proxies to the WebUI through the gluetun service, so
+# Tailscale and Gluetun never fight over routes or firewall rules.
+# Userspace mode needs no NET_ADMIN and no /dev/net/tun.
+
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    container_name: alexandria-tailscale
+    hostname: alexandria
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:?set TS_AUTHKEY in .env}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+      - TS_SERVE_CONFIG=/config/serve.json
+    volumes:
+      - ${DATA_DIR}/tailscale:/var/lib/tailscale
+      - ./gluetun/tailscale/serve.json:/config/serve.json:ro
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    restart: unless-stopped

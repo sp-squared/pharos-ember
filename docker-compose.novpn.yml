@@ -1,0 +1,19 @@
+# Test the node without a VPN account. Not for long-term use: qBittorrent
+# then connects from your own IP address and has no kill switch.
+#   docker compose -f docker-compose.yml -f docker-compose.novpn.yml up -d
+services:
+  gluetun:
+    profiles: ["vpn"]          # not started
+
+  qbittorrent:
+    network_mode: !reset null
+    depends_on: !reset {}
+    ports:
+      - "${WEBUI_BIND:-127.0.0.1}:8080:8080"
+      - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}"
+      - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}/udp"
+
+  archive-controller:
+    network_mode: !reset null
+    environment:
+      - QBIT_URL=http://qbittorrent:8080

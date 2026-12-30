@@ -1,0 +1,599 @@
+"""New Alexandria allocator.
+
+Every CHECK_INTERVAL_SECONDS it:
+  1. rewrites the Kiwix library from the finished .zim files,
+  2. syncs its SQLite state with qBittorrent (status, size, finished or not),
+  3. reads the sources in feeds.txt and works out each torrent's size and how
+     many seeders its swarm has (tracker scrape),
+  4. adds the rarest torrents to qBittorrent, in its own category, until
+     MAX_STORAGE_GB is allocated (counted from qBittorrent's total_size, so a
+     half-downloaded torrent counts at its full size),
+  5. if that ever goes over the quota (a magnet turned out big, or you lowered
+     MAX_STORAGE_GB), follows OVER_QUOTA_ACTION.
+
+Retention: by default it never deletes anything. A torrent with no seeders,
+a stalled one or one whose tracker is gone keeps seeding forever, because
+archive swarms depend on peers that come back now and then. Removing torrents
+is opt-in (PRUNE_WELL_SEEDED, OVER_QUOTA_ACTION=remove), and even then only
+torrents with at least PRUNE_SEEDERS seeders elsewhere are removed once
+finished. Torrents tagged `alexandria-keep` (or from a `keep ` line in
+feeds.txt) are never stopped or removed.
+
+It only ever touches torrents in its own category, never ones you added
+yourself.
+
+Commands (inside the container: docker exec alexandria-controller python app.py ...):
+    python app.py                 run the loop (the container's default)
+    python app.py once            one cycle, then exit
+    python app.py status          totals by status
+    python app.py list [STATUS]   every torrent it knows, or those with STATUS
+    python app.py events [N]      the last N things it did (default 30)
+    python app.py allow HASH      let it add a torrent again that you removed by hand
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import signal
+import sys
+import time
+from dataclasses import dataclass
+
+import requests
+
+import kiwix_library
+import sources
+from qbit import Qbit, QbitError
+from statedb import IN_CLIENT, StateDB
+from torrentmeta import TorrentInfo, scrape_seeders
+
+log = logging.getLogger("alexandria")
+GB = 1024 ** 3
+OVER_QUOTA_ACTIONS = ("stop", "remove", "none")
+
+
+def env(name, default, cast=str):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    if cast is bool:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return cast(raw.strip())
+
+
+@dataclass
+class Config:
+    qbit_url: str = env("QBIT_URL", "http://localhost:8080")
+    qbit_user: str = env("QBIT_USER", "admin")
+    qbit_pass: str = env("QBIT_PASS", "")
+    max_storage: int = int(env("MAX_STORAGE_GB", 400, float) * GB)
+    max_torrent: int = int(env("MAX_TORRENT_GB", 0, float) * GB)   # 0 = no per-torrent limit
+    min_free: int = int(env("MIN_FREE_GB", 20, float) * GB)
+    interval: int = env("CHECK_INTERVAL_SECONDS", 3600, int)
+    feeds_file: str = env("FEEDS_FILE", "/config/feeds.txt")
+    # STATE_FILE is the older setting; its folder is used when STATE_DIR is unset
+    state_dir: str = env("STATE_DIR", os.path.dirname(env("STATE_FILE", "/data/state.json")))
+    downloads: str = env("DOWNLOADS_DIR", "/downloads")
+    category: str = env("CATEGORY", env("ARCHIVE_CATEGORY", "archive-seed"))
+    keep_tag: str = env("KEEP_TAG", "alexandria-keep")
+    prune: bool = env("PRUNE_WELL_SEEDED", False, bool)
+    prune_seeders: int = env("PRUNE_SEEDERS", 10, int)
+    over_quota: str = env("OVER_QUOTA_ACTION", "stop").lower()
+    max_adds: int = env("MAX_ADDS_PER_CYCLE", 10, int)
+    max_lookups: int = env("MAX_LOOKUPS_PER_CYCLE", 100, int)
+    scrape_ttl: float = env("SCRAPE_TTL_HOURS", 12, float) * 3600
+    cooldown: float = env("REMOVED_COOLDOWN_DAYS", 30, float) * 86400
+    retry_failed: float = env("RETRY_FAILED_HOURS", 24, float) * 3600
+    ia_rows: int = env("IA_SEARCH_ROWS", 50, int)
+    configure_qbit: bool = env("CONFIGURE_QBIT", True, bool)
+
+    def __post_init__(self):
+        if self.over_quota not in OVER_QUOTA_ACTIONS:
+            raise ValueError(f"OVER_QUOTA_ACTION must be one of {', '.join(OVER_QUOTA_ACTIONS)}")
+
+    @property
+    def complete_dir(self):
+        return os.path.join(self.downloads, "complete")
+
+    @property
+    def incomplete_dir(self):
+        return os.path.join(self.downloads, "incomplete")
+
+    @property
+    def library_file(self):
+        return os.path.join(self.downloads, "library.xml")
+
+    @property
+    def db_file(self):
+        return os.path.join(self.state_dir, "alexandria.db")
+
+
+def alloc_size(t: dict) -> int:
+    """Bytes a torrent claims: its full size, finished or not. 0 while a magnet
+    is still fetching metadata (qBittorrent reports -1 or 0 then)."""
+    for key in ("total_size", "size"):
+        v = t.get(key)
+        if isinstance(v, (int, float)) and v > 0:
+            return int(v)
+    return 0
+
+
+def client_status(t: dict) -> str:
+    """qBittorrent's state for a torrent, as one of the allocator's statuses."""
+    state = t.get("state", "")
+    if state in ("error", "missingFiles"):
+        return "error"
+    if state.startswith(("stopped", "paused")):
+        return "stopped"
+    if state in ("metaDL", "forcedMetaDL") or alloc_size(t) == 0:
+        return "added"
+    return "seeding" if t.get("progress", 0) >= 1 else "downloading"
+
+
+# ------------------------------------------------------------------ allocator
+class Allocator:
+    def __init__(self, cfg: Config, qb: Qbit, http: requests.Session | None = None,
+                 now=time.time, disk_free=None, db: StateDB | None = None):
+        self.cfg, self.qb = cfg, qb
+        self.http = http or requests.Session()
+        self.http.headers.setdefault("User-Agent", "new-alexandria-allocator/1.1")
+        self.now = now
+        self.disk_free = disk_free or (lambda: shutil.disk_usage(cfg.downloads).free)
+        self.db = db or StateDB(cfg.db_file, now=now)
+        self.configured = False
+
+    # ---- setup
+    def configure_qbit(self) -> None:
+        c = self.cfg
+        make_dirs(c.complete_dir, c.incomplete_dir)
+        self.qb.ensure_category(c.category, c.complete_dir)
+        if c.configure_qbit:
+            self.qb.set_preferences({
+                "temp_path_enabled": True,       # partial files live apart from finished ones
+                "temp_path": c.incomplete_dir,
+                "preallocate_all": True,         # disk space is claimed up front
+                "queueing_enabled": True,
+                "max_active_downloads": 5,
+                "max_active_uploads": -1,        # -1 = no limit, so everything finished keeps seeding
+                "max_active_torrents": -1,
+                # never stop seeding on ratio or time, dead swarm or not
+                "max_ratio_enabled": False,
+                "max_ratio": -1,
+                "max_seeding_time_enabled": False,
+                "max_seeding_time": -1,
+                "max_inactive_seeding_time_enabled": False,
+                "max_inactive_seeding_time": -1,
+            })
+        self.configured = True
+
+    # ---- one pass
+    def run_once(self) -> dict:
+        c = self.cfg
+        books = kiwix_library.refresh(c.library_file, c.complete_dir)
+        if not self.configured:
+            self.configure_qbit()
+
+        everything = self.qb.torrents()
+        ours = [t for t in everything if t.get("category") == c.category]
+        self.sync(ours, {t["hash"].lower() for t in everything})
+        summary = {"added": [], "pruned": [], "over_quota": [], "restarted": []}
+
+        summary["over_quota"] = self.handle_over_quota(ours)
+        if summary["over_quota"] and c.over_quota == "remove":
+            ours = self.qb.torrents(category=c.category)
+        summary["restarted"] = self.restart_held(ours)
+
+        used = sum(alloc_size(t) for t in ours)
+        pending = any(alloc_size(t) == 0 for t in ours)     # magnet still fetching metadata
+        available = self.available(used, ours)
+        present = {t["hash"].lower() for t in everything}
+
+        for cand in self.ranked_candidates(present):
+            if len(summary["added"]) >= c.max_adds:
+                break
+            size = cand["size"]
+            if size is None:                 # magnet with unknown size: one at a time
+                if pending or available <= 0:
+                    continue
+                pending = True
+            elif size > c.max_storage or (c.max_torrent and size > c.max_torrent):
+                continue
+            elif size > available:
+                freed = self.make_room(cand, size - available, ours) if c.prune else []
+                if not freed:
+                    continue
+                summary["pruned"] += [t["name"] for t in freed]
+                freed_hashes = {t["hash"] for t in freed}
+                ours = [t for t in ours if t["hash"] not in freed_hashes]
+                available += sum(alloc_size(t) for t in freed)
+            try:
+                self.add(cand)
+            except (QbitError, requests.RequestException) as exc:
+                log.warning("could not add %s: %s", cand["name"], exc)
+                self.db.event(cand["infohash"], "add-failed", str(exc)[:300])
+                continue
+            summary["added"].append(cand["name"])
+            available -= size or 0
+            used += size or 0
+
+        if summary["added"]:
+            books = kiwix_library.refresh(c.library_file, c.complete_dir)
+        self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books, **summary})
+        log.info("cycle done: %d added, %d pruned, %d over quota, %d restarted; "
+                 "%s of %s allocated; %d book(s) in the reader",
+                 len(summary["added"]), len(summary["pruned"]), len(summary["over_quota"]),
+                 len(summary["restarted"]), _fmt_size(used) if used else "0", _fmt_size(c.max_storage),
+                 books)
+        return summary
+
+    def sync(self, ours: list[dict], present: set[str]) -> None:
+        """Bring the database in line with what qBittorrent actually holds."""
+        seen = set()
+        with self.db.tx():
+            for t in ours:
+                ih = t["hash"].lower()
+                seen.add(ih)
+                row = self.db.get(ih)
+                status = client_status(t)
+                fields = {"name": t.get("name") or (row or {}).get("name")}
+                if alloc_size(t):
+                    fields["size"] = alloc_size(t)
+                if row is None:                       # put in our category by hand
+                    fields.update(source="qbittorrent", added_at=t.get("added_on") or self.now(),
+                                  keep=int(self.cfg.keep_tag in _tags(t)))
+                if t.get("progress", 0) >= 1 and not (row or {}).get("completed_at"):
+                    fields["completed_at"] = t.get("completion_on") or self.now()
+                if row and row["hold"] and status != "stopped":
+                    fields["hold"] = None                 # someone started it again
+                self.db.set_status(ih, status, **fields)
+            for row in self.db.all():
+                if row["status"] in IN_CLIENT and row["infohash"] not in seen:
+                    why = ("moved to another category" if row["infohash"] in present
+                           else "removed outside the allocator")
+                    self.db.set_status(row["infohash"], "removed", why,
+                                       removed_at=self.now(), removed_reason=why)
+                    log.info("%s was %s; it won't be added again (python app.py allow %s)",
+                             row["name"], why, row["infohash"])
+
+    def available(self, used: int, ours: list[dict]) -> int:
+        """Bytes we may still commit: quota left, and real free disk minus the reserve."""
+        still_to_download = sum(max(t.get("amount_left", 0), 0) for t in ours)
+        disk = self.disk_free() - self.cfg.min_free - still_to_download
+        return max(0, min(self.cfg.max_storage - used, disk))
+
+    # ---- candidates
+    def ranked_candidates(self, present: set[str]) -> list[dict]:
+        c, now = self.cfg, self.now()
+        lookups, out, seen = 0, [], set()
+        for line in sources.read_feed_lines(c.feeds_file):
+            try:
+                expanded = sources.expand(line, self.http, ia_rows=c.ia_rows)
+            except Exception as exc:
+                log.warning("could not read source %s: %s", line, exc)
+                continue
+            for cand in expanded:
+                if cand.url in seen:
+                    continue
+                seen.add(cand.url)
+                meta = self.db.url_meta(cand.url)
+                if meta is None:
+                    failed = self.db.url_failed_at(cand.url)
+                    if lookups >= c.max_lookups or (failed and now - failed < c.retry_failed):
+                        continue
+                    lookups += 1
+                    meta = self.lookup(cand.url)
+                    if meta is None:
+                        continue
+                ih = meta["infohash"]
+                self.db.upsert(ih, name=meta["name"], url=cand.url, source=cand.source,
+                               size=meta["size"], keep=int(cand.keep))
+                if ih in present or self.db.blocked(ih, c.cooldown):
+                    continue
+                out.append({**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
+                            "seeders": self.seeders(ih, meta["trackers"])})
+        # pinned first, then fewest seeders; unknown seeder counts go last
+        out.sort(key=lambda m: (not m["keep"], m["seeders"] is None, m["seeders"] or 0))
+        return out
+
+    def lookup(self, url: str) -> dict | None:
+        try:
+            if url.startswith("magnet:"):
+                ih, trackers, name = sources.parse_magnet(url)
+                if not ih:
+                    raise ValueError("magnet link has no BitTorrent v1 hash")
+                meta = {"infohash": ih, "name": name or ih, "size": None, "trackers": trackers}
+            else:
+                resp = self.http.get(url, timeout=60)
+                resp.raise_for_status()
+                info = TorrentInfo.from_bytes(resp.content)
+                self._save_torrent(info.infohash, resp.content)
+                meta = {"infohash": info.infohash, "name": info.name,
+                        "size": info.total_size, "trackers": info.trackers}
+        except Exception as exc:
+            log.warning("skipping %s for now: %s", url, exc)
+            self.db.url_failed(url, str(exc))
+            return None
+        self.db.set_url_meta(url, meta)
+        return meta
+
+    def seeders(self, infohash: str, trackers: list[str]) -> int | None:
+        row = self.db.get(infohash)
+        if row and row["seeders_at"] and self.now() - row["seeders_at"] < self.cfg.scrape_ttl:
+            return row["seeders"]
+        n = scrape_seeders(infohash, trackers)
+        self.db.set_seeders(infohash, n)
+        return n
+
+    # ---- .torrent cache, so each file is downloaded once
+    def _torrent_path(self, infohash: str) -> str:
+        return os.path.join(self.cfg.state_dir, "torrents", f"{infohash}.torrent")
+
+    def _save_torrent(self, infohash: str, data: bytes) -> None:
+        path = self._torrent_path(infohash)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+    def _load_torrent(self, infohash: str) -> bytes | None:
+        try:
+            with open(self._torrent_path(infohash), "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    # ---- changes in qBittorrent
+    def add(self, cand: dict) -> None:
+        tags = [self.cfg.category] + ([self.cfg.keep_tag] if cand["keep"] else [])
+        if cand["url"].startswith("magnet:"):
+            self.qb.add(category=self.cfg.category, tags=tags, save_path=self.cfg.complete_dir,
+                        url=cand["url"])
+        else:
+            data = self._load_torrent(cand["infohash"])
+            if data is None:
+                resp = self.http.get(cand["url"], timeout=60)
+                resp.raise_for_status()
+                data = resp.content
+            self.qb.add(category=self.cfg.category, tags=tags, save_path=self.cfg.complete_dir,
+                        torrent_bytes=data, filename=f"{cand['infohash']}.torrent")
+        self.db.set_status(cand["infohash"], "added", f"from {cand['source'] or cand['url']}",
+                           added_at=self.now(), removed_at=None, removed_reason=None)
+        log.info("added %s (%s, %s seeders)", cand["name"],
+                 _fmt_size(cand["size"]) if cand["size"] else "size unknown",
+                 "?" if cand["seeders"] is None else cand["seeders"])
+
+    def _pinned(self, t: dict) -> bool:
+        if self.cfg.keep_tag in _tags(t):
+            return True
+        row = self.db.get(t["hash"])
+        return bool(row and row["keep"])
+
+    def _well_seeded(self, t: dict) -> bool:
+        """Finished, and at least PRUNE_SEEDERS other seeders. Dead or rare
+        torrents (including unknown counts, -1) never qualify."""
+        return t.get("progress", 0) >= 1 and t.get("num_complete", -1) >= self.cfg.prune_seeders
+
+    def make_room(self, cand: dict, needed: int, ours: list[dict]) -> list[dict]:
+        """PRUNE_WELL_SEEDED: remove well-seeded finished torrents so a rarer one
+        fits. All or nothing."""
+        cand_seeds = cand["seeders"]
+        if cand_seeds is None or cand_seeds >= self.cfg.prune_seeders:
+            return []
+        victims = sorted((t for t in ours if not self._pinned(t) and self._well_seeded(t)
+                          and t["num_complete"] > cand_seeds),
+                         key=lambda t: -t["num_complete"])
+        chosen, freed = [], 0
+        for t in victims:
+            if freed >= needed:
+                break
+            chosen.append(t)
+            freed += alloc_size(t)
+        if freed < needed:
+            return []
+        self.remove(chosen, reason="make room",
+                    detail=f"for {cand['name']} ({cand_seeds} seeders)")
+        return chosen
+
+    def handle_over_quota(self, ours: list[dict]) -> list[str]:
+        """What to do when the allocated total is above MAX_STORAGE_GB.
+
+        stop   (default) stop the newest unfinished torrents, so they stop
+               growing; nothing is deleted, finished torrents keep seeding.
+               They start again by themselves once there is room.
+        remove delete the newest unfinished torrents, then finished ones that
+               are well seeded elsewhere. Never a finished dead or rare one.
+        none   only log a warning.
+        """
+        c = self.cfg
+        # torrents it already stopped for quota count as dealt with, except
+        # with "remove", where they are the first to go
+        held = {t["hash"] for t in ours if (self.db.get(t["hash"]) or {}).get("hold")}
+        active = ours if c.over_quota == "remove" else [t for t in ours if t["hash"] not in held]
+        excess = sum(alloc_size(t) for t in active) - c.max_storage
+        if excess <= 0:
+            return []
+        if c.over_quota == "none":
+            log.warning("%s over MAX_STORAGE_GB; OVER_QUOTA_ACTION=none, so nothing is changed",
+                        _fmt_size(excess))
+            return []
+        # unfinished torrents first; with "remove", then finished well-seeded ones
+        tiers = [[t for t in active if not self._pinned(t) and t.get("progress", 0) < 1]]
+        if c.over_quota == "remove":
+            tiers.append([t for t in active if not self._pinned(t) and self._well_seeded(t)])
+        chosen, freed = [], 0
+        for tier in tiers:
+            if freed >= excess:
+                break
+            picked = fewest_covering(tier, excess - freed)
+            chosen += picked
+            freed += sum(alloc_size(t) for t in picked)
+        if freed < excess:
+            log.warning("still %s over MAX_STORAGE_GB: the rest is finished torrents that are "
+                        "pinned, rare or dead, which are never touched. Raise the quota or remove "
+                        "some yourself.", _fmt_size(excess - freed))
+        if not chosen:
+            return []
+        if c.over_quota == "stop":
+            self.qb.stop([t["hash"] for t in chosen])
+            for t in chosen:
+                self.db.set_status(t["hash"], "stopped", "over MAX_STORAGE_GB", hold="over quota")
+                log.info("stopped %s: over MAX_STORAGE_GB (files kept; it restarts when there is room)",
+                         t["name"])
+        else:
+            self.remove(chosen, reason="over quota", detail="over MAX_STORAGE_GB")
+        return [t["name"] for t in chosen]
+
+    def restart_held(self, ours: list[dict]) -> list[str]:
+        """Start torrents this allocator stopped for quota once they fit again."""
+        held = [t for t in ours if (self.db.get(t["hash"]) or {}).get("hold")]
+        if not held:
+            return []
+        room = self.cfg.max_storage - sum(alloc_size(t) for t in ours if t not in held)
+        started = []
+        for t in sorted(held, key=lambda t: t.get("added_on", 0)):   # oldest first
+            if alloc_size(t) <= room:
+                room -= alloc_size(t)
+                started.append(t)
+        if started:
+            self.qb.start([t["hash"] for t in started])
+            for t in started:
+                self.db.set_status(t["hash"], client_status({**t, "state": ""}), "room again",
+                                   hold=None)
+                log.info("restarted %s: it fits under MAX_STORAGE_GB again", t["name"])
+        return [t["name"] for t in started]
+
+    def remove(self, torrents: list[dict], reason: str, detail: str = "") -> None:
+        self.qb.delete([t["hash"] for t in torrents], delete_files=True)
+        for t in torrents:
+            self.db.set_status(t["hash"], "removed", detail or reason,
+                               removed_at=self.now(), removed_reason=reason)
+            log.info("removed %s (%s seeders in swarm): %s", t["name"], t.get("num_complete"),
+                     detail or reason)
+
+
+def fewest_covering(torrents: list[dict], needed: int) -> list[dict]:
+    """Few torrents whose sizes add up to at least `needed`: the smallest one
+    that covers it alone if there is one, else the biggest first. Returns all
+    of them when even that isn't enough."""
+    alone = [t for t in torrents if alloc_size(t) >= needed]
+    if alone:
+        return [min(alone, key=lambda t: (alloc_size(t), -t.get("added_on", 0)))]
+    chosen, freed = [], 0
+    for t in sorted(torrents, key=lambda t: (-alloc_size(t), -t.get("added_on", 0))):
+        if freed >= needed:
+            break
+        chosen.append(t)
+        freed += alloc_size(t)
+    return chosen
+
+
+def make_dirs(*paths: str) -> None:
+    """Create folders; when running as root, hand them to PUID/PGID so
+    qBittorrent (which runs as that user) can write into them."""
+    uid, gid = os.environ.get("PUID"), os.environ.get("PGID")
+    for path in paths:
+        os.makedirs(path, exist_ok=True)
+        if uid and gid and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                os.chown(path, int(uid), int(gid))
+            except OSError as exc:      # e.g. some Windows-backed mounts
+                log.debug("could not chown %s: %s", path, exc)
+
+
+def _tags(t: dict) -> set[str]:
+    return {x.strip() for x in t.get("tags", "").split(",") if x.strip()}
+
+
+# ------------------------------------------------------------------ commands
+def _fmt_size(n) -> str:
+    if not n:
+        return "?"
+    for unit, scale in (("TB", 1024 ** 4), ("GB", GB), ("MB", 1024 ** 2)):
+        if n >= scale or unit == "MB":
+            return f"{n / scale:.2f} {unit}"
+
+
+def cli(cfg: Config, args: list[str]) -> int:
+    db = StateDB(cfg.db_file)
+    cmd = args[0]
+    if cmd == "status":
+        last = db.get_kv("last_run")
+        if last:
+            print(f"last cycle: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last['at']))}, "
+                  f"{_fmt_size(last['used'])} of {_fmt_size(cfg.max_storage)} allocated, "
+                  f"{last['books']} book(s) in the reader")
+        for status, s in sorted(db.summary().items()):
+            print(f"{status:12} {s['count']:6}  {_fmt_size(s['bytes'])}")
+    elif cmd == "list":
+        for r in db.all(args[1] if len(args) > 1 else None):
+            seeds = "?" if r["seeders"] is None else r["seeders"]
+            pin = " keep" if r["keep"] else ""
+            why = f"  ({r['removed_reason'] or r['hold']})" if r["removed_reason"] or r["hold"] else ""
+            print(f"{r['infohash']}  {r['status']:11} {_fmt_size(r['size']):>10}  "
+                  f"{seeds!s:>4} seeders{pin}  {r['name']}{why}")
+    elif cmd == "events":
+        n = int(args[1]) if len(args) > 1 else 30
+        for e in reversed(db.events(n)):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"]))
+            print(f"{when}  {e['event']:11} {e['name'] or e['infohash'] or ''}  {e['detail'] or ''}")
+    elif cmd == "allow" and len(args) == 2:
+        if not db.forget_removal(args[1]):
+            print("no removed torrent with that hash")
+            return 1
+        print("ok: it can be added again on the next cycle")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+# ------------------------------------------------------------------ main loop
+def main(argv: list[str]) -> int:
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = Config()
+    if argv and argv[0] not in ("once", "run"):
+        return cli(cfg, argv)
+    if not cfg.qbit_pass:
+        log.error("QBIT_PASS is empty. Set it in .env (see README: first start of qBittorrent).")
+        return 1
+    stop = {"now": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+
+    make_dirs(cfg.complete_dir, cfg.incomplete_dir)
+    kiwix_library.refresh(cfg.library_file, cfg.complete_dir)   # reader needs the file at start
+    qb = Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass)
+    alloc = Allocator(cfg, qb)
+    once = bool(argv and argv[0] == "once")
+    logged_in = False
+    while not stop["now"]:
+        wait = cfg.interval
+        try:
+            if not logged_in:
+                qb.login()
+                logged_in = True
+                log.info("connected to qBittorrent %s at %s", qb.version(), cfg.qbit_url)
+            alloc.run_once()
+            if once:
+                return 0
+        except QbitError as exc:
+            # wrong password: wait a full interval, because qBittorrent bans an
+            # address after several failed logins
+            log.error("qBittorrent: %s", exc)
+            logged_in = False
+        except requests.RequestException as exc:
+            log.warning("qBittorrent not reachable yet (%s); retrying in 60 s", exc)
+            logged_in, wait = False, 60
+        except Exception:
+            log.exception("cycle failed")
+        if once:
+            return 1
+        deadline = time.time() + wait
+        while not stop["now"] and time.time() < deadline:
+            time.sleep(1)
+    alloc.db.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,4 @@
+{"responseHeader":{"status":0},"response":{"numFound":2,"start":0,"docs":[
+ {"identifier":"adventures_sherlock_holmes_librivox","title":"The Adventures of Sherlock Holmes","creator":["Arthur Conan Doyle"],"mediatype":"audio","collection":["librivoxaudio","audio_bookspoetry"],"item_size":412345678,"publicdate":"2008-05-20T10:11:12Z","language":"eng","licenseurl":"http://creativecommons.org/publicdomain/mark/1.0/","description":"<p>LibriVox recording of twelve stories.</p>"},
+ {"identifier":"DuckandC1951","title":"Duck and Cover","creator":"Archer Productions","mediatype":"movies","collection":["prelinger"],"item_size":"123456789","publicdate":"2002-01-01T00:00:00Z","date":"1951"}
+]}}

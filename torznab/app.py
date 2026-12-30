@@ -1,0 +1,369 @@
+"""New Alexandria Torznab indexer.
+
+Serves the node's open-collection catalog over the Torznab API, so Prowlarr
+can add it as a generic Torznab indexer and *arr apps can search it.
+
+    GET /api?t=caps
+    GET /api?t=search&q=...                  (empty q = newest items)
+    GET /api?t=book&author=...&title=...     (Readarr)
+    GET /api?t=movie&q=...  /api?t=music&q=...
+    GET /dl/<item id>                        the .torrent (or a redirect to it)
+    GET /health
+"""
+from __future__ import annotations
+
+import email.utils
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from xml.etree import ElementTree as ET
+
+import requests
+
+import importers
+from catalog import CATEGORIES, SUBCATS, Catalog
+from torrents import magnet_link, webseed_torrent
+
+log = logging.getLogger("torznab")
+
+TORZNAB_NS = "http://torznab.com/schemas/2015/feed"
+ATOM_NS = "http://www.w3.org/2005/Atom"
+ET.register_namespace("torznab", TORZNAB_NS)
+ET.register_namespace("atom", ATOM_NS)
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+class Settings:
+    def __init__(self):
+        self.data_dir = os.environ.get("DATA_DIR", "/data")
+        self.sources_file = os.environ.get("SOURCES_FILE", "/config/sources.txt")
+        self.api_key = os.environ.get("API_KEY", "")
+        self.port = env_int("PORT", 9090)
+        self.public_url = os.environ.get("PUBLIC_URL", "").rstrip("/")
+        self.refresh_hours = env_int("REFRESH_HOURS", 168)
+        self.ia_max_items = env_int("IA_MAX_ITEMS", 10000)
+        self.at_fetch_torrents = env_int("AT_FETCH_TORRENTS", 200)
+        self.gutenberg_epub_url = os.environ.get(
+            "GUTENBERG_EPUB_URL", "https://www.gutenberg.org/cache/epub/{id}/pg{id}-images-3.epub")
+        self.gutenberg_max_bytes = env_int("GUTENBERG_MAX_MB", 100) * 1024 * 1024
+        self.estimated_book_bytes = env_int("ESTIMATED_BOOK_KB", 1024) * 1024
+        self.trackers = [t.strip() for t in os.environ.get("TRACKERS", "").split(",") if t.strip()]
+
+
+# ------------------------------------------------------------------ dates
+def rfc822(value: str) -> str:
+    value = (value or "").strip()
+    dt = None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            dt = datetime.strptime(value[:len(datetime(2000, 1, 1).strftime(fmt))], fmt)
+            break
+        except ValueError:
+            continue
+    if dt is None:
+        dt = datetime(2000, 1, 1)
+    return email.utils.format_datetime(dt.replace(tzinfo=timezone.utc))
+
+
+# ------------------------------------------------------------------ XML
+def xml_bytes(root: ET.Element) -> bytes:
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+
+
+def error_xml(code: int, description: str) -> bytes:
+    return xml_bytes(ET.Element("error", code=str(code), description=description))
+
+
+def caps_xml(base: str) -> bytes:
+    caps = ET.Element("caps")
+    ET.SubElement(caps, "server", version="1.0", title="New Alexandria",
+                  strapline="Open-licence and public-domain collections", url=base + "/")
+    ET.SubElement(caps, "limits", max="100", default="50")
+    ET.SubElement(caps, "registration", available="no", open="no")
+    searching = ET.SubElement(caps, "searching")
+    ET.SubElement(searching, "search", available="yes", supportedParams="q")
+    ET.SubElement(searching, "tv-search", available="no", supportedParams="q")
+    ET.SubElement(searching, "movie-search", available="yes", supportedParams="q")
+    ET.SubElement(searching, "music-search", available="yes", supportedParams="q")
+    ET.SubElement(searching, "audio-search", available="yes", supportedParams="q")
+    ET.SubElement(searching, "book-search", available="yes", supportedParams="q,author,title")
+    cats = ET.SubElement(caps, "categories")
+    subs = {s for v in SUBCATS.values() for s in v}
+    for cid, name in CATEGORIES.items():
+        if cid in subs:
+            continue
+        cat = ET.SubElement(cats, "category", id=str(cid), name=name)
+        for sid in SUBCATS.get(cid, []):
+            ET.SubElement(cat, "subcat", id=str(sid), name=CATEGORIES[sid])
+    return xml_bytes(caps)
+
+
+def item_title(row) -> str:
+    """Readarr parses 'Author - Title' best, so books get that shape."""
+    cats = row["categories"].split()
+    title = row["title"]
+    if row["author"] and ("7020" in cats or "3030" in cats):
+        title = f"{row['author']} - {title}"
+    if row["id"].startswith("gutenberg:"):
+        title += " [EPUB]"
+    return title
+
+
+def results_xml(rows, base: str, settings: Settings, offset: int, total_hint: int) -> bytes:
+    rss = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(rss, "channel")
+    ET.SubElement(channel, f"{{{ATOM_NS}}}link", href=base + "/api", rel="self",
+                  type="application/rss+xml")
+    ET.SubElement(channel, "title").text = "New Alexandria"
+    ET.SubElement(channel, "description").text = "Open-licence and public-domain collections"
+    ET.SubElement(channel, "link").text = base + "/"
+    ET.SubElement(channel, f"{{{TORZNAB_NS}}}response", offset=str(offset), total=str(total_hint))
+    key = f"?apikey={urllib.parse.quote(settings.api_key)}" if settings.api_key else ""
+    for row in rows:
+        size = row["size"] or (settings.estimated_book_bytes if row["id"].startswith("gutenberg:") else 0)
+        link = f"{base}/dl/{urllib.parse.quote(row['id'], safe='')}{key}"
+        it = ET.SubElement(channel, "item")
+        ET.SubElement(it, "title").text = item_title(row)
+        ET.SubElement(it, "guid", isPermaLink="false").text = row["id"]
+        ET.SubElement(it, "link").text = link
+        if row["info_url"]:
+            ET.SubElement(it, "comments").text = row["info_url"]
+        ET.SubElement(it, "pubDate").text = rfc822(row["pub_date"])
+        ET.SubElement(it, "size").text = str(size)
+        desc = row["description"]
+        if row["license"]:
+            desc = f"{desc} Licence: {row['license']}".strip()
+        ET.SubElement(it, "description").text = desc
+        ET.SubElement(it, "enclosure", url=link, length=str(size), type="application/x-bittorrent")
+        for cid in row["categories"].split():
+            ET.SubElement(it, "category").text = cid
+        attrs = [("category", c) for c in row["categories"].split()]
+        attrs.append(("size", str(size)))
+        if row["infohash"]:
+            attrs.append(("infohash", row["infohash"]))
+        if row["magnet"]:
+            attrs.append(("magneturl", row["magnet"]))
+        if row["author"]:
+            attrs.append(("author", row["author"]))
+        if "7020" in row["categories"].split():
+            attrs.append(("booktitle", row["title"]))
+        attrs += [("downloadvolumefactor", "1"), ("uploadvolumefactor", "1")]
+        for name, value in attrs:
+            ET.SubElement(it, f"{{{TORZNAB_NS}}}attr", name=name, value=value)
+    return xml_bytes(rss)
+
+
+# ------------------------------------------------------------------ the node
+class Node:
+    def __init__(self, settings: Settings, http: requests.Session | None = None):
+        self.settings = settings
+        os.makedirs(os.path.join(settings.data_dir, "torrents"), exist_ok=True)
+        self.catalog = Catalog(os.path.join(settings.data_dir, "catalog.db"))
+        self.http = http or importers.session()
+        self.status: dict[str, dict] = {}
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    # ---------------------------------------------------- catalog refresh
+    def refresh_once(self) -> None:
+        lines = importers.read_sources(self.settings.sources_file)
+        opts = {"ia_max_items": self.settings.ia_max_items,
+                "at_fetch_torrents": self.settings.at_fetch_torrents}
+        for line in lines:
+            started = time.time()
+            try:
+                n = self.catalog.replace_source(line, importers.items_for_line(line, self.http, opts))
+                self.status[line] = {"ok": True, "items": n, "at": int(started),
+                                     "seconds": round(time.time() - started, 1)}
+                log.info("%s: %d items", line, n)
+            except Exception as exc:
+                # keep the previous items from this source until it works again
+                self.status[line] = {"ok": False, "error": str(exc)[:300], "at": int(started)}
+                log.warning("%s failed: %s", line, exc)
+        if lines:
+            dropped = self.catalog.drop_sources_except(lines)
+            if dropped:
+                log.info("removed %d items from sources no longer listed", dropped)
+
+    def refresh_forever(self) -> None:
+        while True:
+            self.refresh_once()
+            time.sleep(max(1, self.settings.refresh_hours) * 3600)
+
+    # ---------------------------------------------------- downloads
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def gutenberg_torrent(self, item_id: str) -> bytes:
+        num = item_id.split(":", 1)[1]
+        if not num.isdigit():
+            raise ValueError("bad Gutenberg id")
+        path = os.path.join(self.settings.data_dir, "torrents", f"gutenberg-{num}.torrent")
+        with self._lock_for(path):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    return fh.read()
+            url = self.settings.gutenberg_epub_url.format(id=num)
+            data = bytearray()
+            with self.http.get(url, timeout=120, stream=True) as resp:
+                resp.raise_for_status()
+                for chunk in resp.iter_content(64 * 1024):
+                    data += chunk
+                    if len(data) > self.settings.gutenberg_max_bytes:
+                        raise ValueError("EPUB is larger than GUTENBERG_MAX_MB")
+            filename = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1] or f"pg{num}.epub"
+            torrent, infohash = webseed_torrent(bytes(data), filename, url, self.settings.trackers)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(torrent)
+            os.replace(tmp, path)
+            self.catalog.set_torrent_facts(item_id, infohash, len(data))
+            log.info("made torrent for %s (%d bytes, %s)", item_id, len(data), infohash)
+            return torrent
+
+
+# ------------------------------------------------------------------ HTTP
+FUNCTIONS = {"search": None, "book": [7000, 3030], "movie": [2000], "music": [3000],
+             "audio": [3000], "tvsearch": "unsupported", "tv-search": "unsupported"}
+
+
+def make_handler(node: Node):
+    settings = node.settings
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "NewAlexandriaTorznab/0.1"
+
+        def log_message(self, fmt, *args):
+            log.debug("%s %s", self.address_string(), fmt % args)
+
+        def _send(self, code: int, body: bytes, ctype: str = "application/xml; charset=utf-8",
+                  headers: dict | None = None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _base(self) -> str:
+            if settings.public_url:
+                return settings.public_url
+            host = self.headers.get("Host") or f"localhost:{settings.port}"
+            return f"http://{host}"
+
+        def _authorised(self, params) -> bool:
+            return not settings.api_key or params.get("apikey", [""])[0] == settings.api_key
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            parts = urllib.parse.urlsplit(self.path)
+            params = urllib.parse.parse_qs(parts.query)
+            path = parts.path.rstrip("/") or "/"
+            try:
+                if path == "/health":
+                    import json
+                    body = json.dumps({"items": node.catalog.count(), "sources": node.status}).encode()
+                    return self._send(200, body, "application/json")
+                if path in ("/api", "/api/v1/api", "/torznab/api"):
+                    return self._api(params)
+                if path.startswith("/dl/"):
+                    return self._download(urllib.parse.unquote(path[4:]), params)
+                if path == "/":
+                    msg = (f"New Alexandria Torznab indexer: {node.catalog.count()} items.\n"
+                           f"Add {self._base()}/api to Prowlarr as a Generic Torznab indexer.\n")
+                    return self._send(200, msg.encode(), "text/plain; charset=utf-8")
+                return self._send(404, b"not found", "text/plain")
+            except Exception as exc:
+                log.exception("request failed")
+                return self._send(500, error_xml(900, f"Internal error: {exc}"[:200]))
+
+        def _api(self, params):
+            if not self._authorised(params):
+                return self._send(200, error_xml(100, "Incorrect user credentials"))
+            t = params.get("t", [""])[0]
+            if t == "caps":
+                return self._send(200, caps_xml(self._base()))
+            if t not in FUNCTIONS:
+                return self._send(200, error_xml(202, f"No such function ({t})"))
+            first = lambda k: params.get(k, [""])[0].strip()
+            try:
+                limit = min(100, max(1, int(first("limit") or 50)))
+                offset = max(0, int(first("offset") or 0))
+                cats = [int(c) for c in ",".join(params.get("cat", [])).split(",") if c.strip()]
+            except ValueError:
+                return self._send(200, error_xml(201, "Incorrect parameter"))
+            default_cats = FUNCTIONS[t]
+            # Torznab: unsupported search types or params give an empty result, not an error
+            if default_cats == "unsupported" or any(first(k) for k in ("imdbid", "tvdbid", "rid", "tmdbid")):
+                rows, total = [], offset
+            else:
+                if not cats and default_cats:
+                    cats = default_cats
+                q = first("q")
+                author, title = (first("author"), first("title")) if t == "book" else ("", "")
+                if t in ("music", "audio") and not q:
+                    q = " ".join(filter(None, (first("artist"), first("album"))))
+                rows, total = node.catalog.search(q=q, author=author, title=title,
+                                                  cats=cats or None, limit=limit, offset=offset,
+                                                  with_total=True)
+            if not rows:
+                total = offset
+            body = results_xml(rows, self._base(), settings, offset, total)
+            return self._send(200, body, "application/rss+xml; charset=utf-8")
+
+        def _download(self, item_id: str, params):
+            if not self._authorised(params):
+                return self._send(403, b"bad apikey", "text/plain")
+            row = node.catalog.get(item_id)
+            if row is None:
+                return self._send(404, b"no such item", "text/plain")
+            if row["torrent_url"]:
+                return self._send(302, b"", "text/plain", {"Location": row["torrent_url"]})
+            if row["magnet"]:
+                return self._send(302, b"", "text/plain", {"Location": row["magnet"]})
+            if item_id.startswith("gutenberg:"):
+                try:
+                    data = node.gutenberg_torrent(item_id)
+                except Exception as exc:
+                    log.warning("could not make torrent for %s: %s", item_id, exc)
+                    return self._send(502, f"could not fetch the book: {exc}".encode()[:300], "text/plain")
+                fname = re.sub(r"[^A-Za-z0-9._-]", "_", item_id) + ".torrent"
+                return self._send(200, data, "application/x-bittorrent",
+                                  {"Content-Disposition": f'attachment; filename="{fname}"'})
+            if row["infohash"]:
+                return self._send(302, b"", "text/plain",
+                                  {"Location": magnet_link(row["infohash"], row["title"])})
+            return self._send(404, b"item has no torrent", "text/plain")
+
+    return Handler
+
+
+def main():
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = Settings()
+    node = Node(settings)
+    threading.Thread(target=node.refresh_forever, daemon=True, name="refresh").start()
+    server = ThreadingHTTPServer(("0.0.0.0", settings.port), make_handler(node))
+    log.info("listening on :%d with %d catalog items", settings.port, node.catalog.count())
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,47 @@
+# qBittorrent for New Alexandria, routed through Gluetun.
+#
+# Paste this service into the node's docker-compose.yml (or use it as an
+# override file). All of qBittorrent's traffic goes through the "gluetun"
+# service: if the VPN drops, qBittorrent has no network at all.
+#
+# Because qBittorrent shares Gluetun's network, its ports are published on
+# the gluetun service, not here. Gluetun needs:
+#     ports:
+#       - "127.0.0.1:8080:8080"                       # WebUI, this machine only
+#       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}"
+#       - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}/udp"
+# and other containers reach the WebUI at http://gluetun:8080 (or
+# http://localhost:8080 if they also use network_mode: "service:gluetun").
+#
+# After the first start, run once from the node folder:
+#     python3 qbittorrent/setup_qbittorrent.py --env-file .env
+services:
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: alexandria-p2p
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy        # start only once the tunnel is up
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-America/Los_Angeles}
+      - WEBUI_PORT=8080
+      - TORRENTING_PORT=${TORRENT_PORT:-6881}
+    volumes:
+      - ${DATA_DIR:?set DATA_DIR in .env}/qbit-config:/config
+      # finished torrents in /downloads/complete, partial ones in
+      # /downloads/incomplete (the setup script sets both)
+      - ${DATA_DIR}/library:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    restart: unless-stopped

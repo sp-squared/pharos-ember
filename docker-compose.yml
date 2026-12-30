@@ -1,0 +1,138 @@
+# New Alexandria node: seeds openly licensed and public-domain collections
+# over BitTorrent within a storage quota, through a VPN, and serves finished
+# Kiwix (.zim) books through a local reader. Settings live in .env.
+#
+#   qBittorrent WebUI  http://localhost:8080   (published by gluetun)
+#   Kiwix reader       http://localhost:8081
+#   Torznab indexer    http://localhost:9090   (add to Prowlarr, see torznab/README.md)
+#
+# .env sets COMPOSE_FILE, so `docker compose up -d` also loads
+# gluetun/docker-compose.gluetun.yml (VPN keys, port forwarding, port-sync).
+#
+# No VPN account yet? Test without one:
+#   docker compose -f docker-compose.yml -f docker-compose.novpn.yml up -d
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3
+    container_name: alexandria-vpn
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER:-}
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:-}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:-}
+      - SERVER_COUNTRIES=${SERVER_COUNTRIES:-}
+      - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - TZ=${TZ:-America/Los_Angeles}
+    # Every container on gluetun's network shares these ports, so they are
+    # published here and nowhere else.
+    ports:
+      - "${WEBUI_BIND:-127.0.0.1}:8080:8080"          # qBittorrent WebUI
+      - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}"
+      - "${TORRENT_PORT:-6881}:${TORRENT_PORT:-6881}/udp"
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: alexandria-p2p
+    network_mode: "service:gluetun"                  # no VPN, no traffic (kill switch)
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-America/Los_Angeles}
+      - WEBUI_PORT=8080
+      - TORRENTING_PORT=${TORRENT_PORT:-6881}
+    volumes:
+      - ${DATA_DIR:?set DATA_DIR in .env}/qbit-config:/config
+      - ${DATA_DIR}/library:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    restart: unless-stopped
+
+  archive-controller:
+    build: ./controller
+    container_name: alexandria-controller
+    network_mode: "service:gluetun"                  # feed downloads go through the VPN too
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+    environment:
+      - QBIT_URL=http://localhost:8080
+      - QBIT_USER=${QBIT_USER:-admin}
+      - QBIT_PASS=${QBIT_PASS:?set QBIT_PASS in .env}
+      - MAX_STORAGE_GB=${MAX_STORAGE_GB:-500}
+      - MAX_TORRENT_GB=${MAX_TORRENT_GB:-0}
+      - MIN_FREE_GB=${MIN_FREE_GB:-20}
+      - CHECK_INTERVAL_SECONDS=${CHECK_INTERVAL_SECONDS:-3600}
+      - PRUNE_WELL_SEEDED=${PRUNE_WELL_SEEDED:-false}
+      - PRUNE_SEEDERS=${PRUNE_SEEDERS:-10}
+      - OVER_QUOTA_ACTION=${OVER_QUOTA_ACTION:-stop}
+      - CATEGORY=${ARCHIVE_CATEGORY:-archive-seed}
+      - STATE_FILE=/data/state.json
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-America/Los_Angeles}
+    volumes:
+      - ${DATA_DIR}/library:/downloads
+      - ${DATA_DIR}/controller-data:/data
+      - ./feeds.txt:/config/feeds.txt:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+
+  kiwix-reader:
+    image: ghcr.io/kiwix/kiwix-serve:latest
+    container_name: alexandria-reader
+    depends_on:
+      archive-controller:
+        condition: service_healthy                   # library.xml exists
+    volumes:
+      - ${DATA_DIR}/library:/data:ro
+    # Read the library file the controller keeps and reload it when it changes,
+    # instead of "*.zim" (which misses new books and can hit partial files).
+    command: ["--library", "--monitorLibrary", "/data/library.xml"]
+    ports:
+      - "${READER_BIND:-127.0.0.1}:8081:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  torznab:
+    # Catalog of open collections served as a Torznab indexer for Prowlarr.
+    # It only reads public catalogs over HTTPS, so it stays off the VPN.
+    build: ./torznab
+    container_name: alexandria-torznab
+    environment:
+      - API_KEY=${TORZNAB_API_KEY:?set TORZNAB_API_KEY in .env}
+      - REFRESH_HOURS=${TORZNAB_REFRESH_HOURS:-168}
+      - IA_MAX_ITEMS=${TORZNAB_IA_MAX_ITEMS:-10000}
+      - TZ=${TZ:-America/Los_Angeles}
+    volumes:
+      - ${DATA_DIR}/torznab:/data
+      - ./torznab/sources.txt:/config/sources.txt:ro
+    ports:
+      - "${TORZNAB_BIND:-127.0.0.1}:9090:9090"
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    restart: unless-stopped

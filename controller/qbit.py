@@ -1,0 +1,97 @@
+"""Minimal qBittorrent Web API (v2) client: only the calls the allocator uses.
+
+Written against qBittorrent 5.x (stop/start replaced pause/resume in 5.0).
+"""
+from __future__ import annotations
+
+import json
+
+import requests
+
+
+class QbitError(RuntimeError):
+    pass
+
+
+class Qbit:
+    def __init__(self, url: str, user: str, password: str, timeout: float = 30):
+        self.base = url.rstrip("/") + "/api/v2"
+        self.user, self.password, self.timeout = user, password, timeout
+        self.s = requests.Session()
+        # qBittorrent's CSRF check accepts requests whose Referer matches its URL.
+        self.s.headers["Referer"] = url.rstrip("/")
+
+    def login(self) -> None:
+        r = self.s.post(f"{self.base}/auth/login", timeout=self.timeout,
+                        data={"username": self.user, "password": self.password})
+        # qBittorrent 5.2+ answers 204 (ok) or 401; older versions 200 "Ok." / "Fails."
+        if r.status_code not in (200, 204) or r.text.strip() == "Fails.":
+            raise QbitError(f"login failed (HTTP {r.status_code}: {r.text.strip()[:80] or 'wrong user or password'})")
+
+    def _call(self, method: str, path: str, **kw) -> requests.Response:
+        r = self.s.request(method, f"{self.base}/{path}", timeout=self.timeout, **kw)
+        if r.status_code in (401, 403):     # session expired: log in once more
+            self.login()
+            r = self.s.request(method, f"{self.base}/{path}", timeout=self.timeout, **kw)
+        if r.status_code >= 400:
+            raise QbitError(f"{path}: HTTP {r.status_code} {r.text.strip()[:120]}")
+        return r
+
+    def version(self) -> str:
+        return self._call("GET", "app/version").text
+
+    def preferences(self) -> dict:
+        return self._call("GET", "app/preferences").json()
+
+    def set_preferences(self, prefs: dict) -> None:
+        self._call("POST", "app/setPreferences", data={"json": json.dumps(prefs)})
+
+    def ensure_category(self, name: str, save_path: str) -> None:
+        existing = self._call("GET", "torrents/categories").json()
+        if name in existing:
+            if existing[name].get("savePath") != save_path:
+                self._call("POST", "torrents/editCategory", data={"category": name, "savePath": save_path})
+        else:
+            self._call("POST", "torrents/createCategory", data={"category": name, "savePath": save_path})
+
+    def torrents(self, category: str | None = None) -> list[dict]:
+        params = {"category": category} if category is not None else {}
+        return self._call("GET", "torrents/info", params=params).json()
+
+    def add(self, *, category: str, tags: list[str], save_path: str,
+            torrent_bytes: bytes | None = None, url: str | None = None,
+            filename: str = "item.torrent") -> None:
+        # Set the folder explicitly: a category's folder only applies when
+        # automatic torrent management is on, which it isn't by default.
+        data = {"category": category, "tags": ",".join(tags), "savepath": save_path,
+                "autoTMM": "false"}
+        files = None
+        if torrent_bytes is not None:
+            files = {"torrents": (filename, torrent_bytes, "application/x-bittorrent")}
+        elif url:
+            data["urls"] = url
+        else:
+            raise ValueError("need torrent_bytes or url")
+        r = self._call("POST", "torrents/add", data=data, files=files)
+        if r.text.strip() == "Fails.":
+            raise QbitError("qBittorrent refused the torrent")
+
+    def _state_call(self, new: str, old: str, hashes: list[str]) -> None:
+        """qBittorrent 5 renamed pause/resume to stop/start; try the new name first."""
+        data = {"hashes": "|".join(hashes)}
+        try:
+            self._call("POST", f"torrents/{new}", data=data)
+        except QbitError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            self._call("POST", f"torrents/{old}", data=data)
+
+    def stop(self, hashes: list[str]) -> None:
+        self._state_call("stop", "pause", hashes)
+
+    def start(self, hashes: list[str]) -> None:
+        self._state_call("start", "resume", hashes)
+
+    def delete(self, hashes: list[str], delete_files: bool = True) -> None:
+        self._call("POST", "torrents/delete",
+                   data={"hashes": "|".join(hashes), "deleteFiles": str(delete_files).lower()})

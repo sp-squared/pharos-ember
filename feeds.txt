@@ -1,0 +1,20 @@
+# Sources the allocator seeds from. One per line; `#` starts a comment.
+# Put `keep ` in front of a line to pin what it yields (added first, never pruned).
+# Only list openly licensed or public-domain collections.
+#
+#   https://.../file.torrent         one torrent
+#   magnet:?xt=urn:btih:...          one magnet link
+#   https://.../feed                 RSS, Atom or OPDS feed of torrents (Kiwix catalog works)
+#   https://.../list.txt             plain list of .torrent links
+#   ia:<identifier>                  one Internet Archive item
+#   ia-search:<query>                Internet Archive advanced-search query
+
+# Kiwix: English ZIMs from the official catalog (Wikimedia projects, Gutenberg, etc.)
+https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+
+# Internet Archive: Project Gutenberg public-domain texts
+ia-search:collection:gutenberg AND mediatype:texts
+
+# Example of a pinned book you always want offline (pick a real file from
+# https://download.kiwix.org/zim/ and add .torrent to its name):
+# keep https://download.kiwix.org/zim/wikibooks/<file>.zim.torrent

@@ -1,0 +1,211 @@
+"""The allocator's memory: one SQLite file in the state folder.
+
+Every torrent the allocator has ever seen gets one row in `torrents`, keyed by
+its info-hash, with its size, the feeds.txt line it came from (`source`) and
+its status. `urls` remembers what each feed URL resolved to, so a .torrent is
+fetched once, and `events` is a plain log of what the allocator did and why.
+
+Statuses
+    candidate    listed by a feed, not added (yet)
+    added        handed to qBittorrent, waiting for metadata
+    downloading  in qBittorrent, not finished
+    seeding      finished and shared (stalled or not: dead swarms count too)
+    stopped      stopped in qBittorrent (by you, or by OVER_QUOTA_ACTION=stop)
+    error        qBittorrent reports an error or missing files
+    removed      gone from qBittorrent; removed_reason says why
+
+Only the allocator's own process writes this file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS torrents (
+    infohash        TEXT PRIMARY KEY,
+    name            TEXT,
+    url             TEXT,
+    source          TEXT,
+    size            INTEGER,          -- bytes (qBittorrent total_size); NULL until known
+    status          TEXT NOT NULL,
+    keep            INTEGER NOT NULL DEFAULT 0,
+    seeders         INTEGER,          -- swarm seeders from the last tracker scrape
+    seeders_at      REAL,
+    first_seen      REAL,
+    added_at        REAL,
+    completed_at    REAL,
+    removed_at      REAL,
+    removed_reason  TEXT,
+    hold            TEXT,             -- set while the allocator itself keeps it stopped
+    updated_at      REAL
+);
+CREATE INDEX IF NOT EXISTS torrents_status ON torrents(status);
+CREATE TABLE IF NOT EXISTS urls (
+    url         TEXT PRIMARY KEY,
+    infohash    TEXT,
+    name        TEXT,
+    size        INTEGER,
+    trackers    TEXT,                 -- JSON list
+    fetched_at  REAL,
+    failed_at   REAL,
+    error       TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id        INTEGER PRIMARY KEY,
+    at        REAL NOT NULL,
+    infohash  TEXT,
+    event     TEXT NOT NULL,
+    detail    TEXT
+);
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+# statuses of torrents that are (or should be) inside qBittorrent
+IN_CLIENT = ("added", "downloading", "seeding", "stopped", "error")
+# the allocator removed it; may come back after REMOVED_COOLDOWN_DAYS
+REMOVED_BY_ALLOCATOR = ("over quota", "make room")
+
+
+class StateDB:
+    def __init__(self, path: str, now=time.time):
+        self.path, self.now = path, now
+        if path != ":memory:":
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        # isolation_level=None: autocommit; batches use `with self.tx():`
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        # The default rollback journal, not WAL: WAL needs shared memory, which
+        # Docker Desktop's Windows/macOS bind mounts don't provide reliably.
+        self.db.execute("PRAGMA journal_mode=DELETE")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def tx(self):
+        return _Tx(self.db)
+
+    # ------------------------------------------------------------ urls
+    def url_meta(self, url: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM urls WHERE url=? AND infohash IS NOT NULL", (url,)).fetchone()
+        if row is None:
+            return None
+        return {"infohash": row["infohash"], "name": row["name"], "size": row["size"],
+                "trackers": json.loads(row["trackers"] or "[]")}
+
+    def set_url_meta(self, url: str, meta: dict) -> None:
+        self.db.execute(
+            "INSERT INTO urls(url, infohash, name, size, trackers, fetched_at, failed_at, error) "
+            "VALUES(?,?,?,?,?,?,NULL,NULL) ON CONFLICT(url) DO UPDATE SET infohash=excluded.infohash, "
+            "name=excluded.name, size=excluded.size, trackers=excluded.trackers, "
+            "fetched_at=excluded.fetched_at, failed_at=NULL, error=NULL",
+            (url, meta["infohash"], meta["name"], meta["size"], json.dumps(meta["trackers"]), self.now()))
+
+    def url_failed(self, url: str, error: str) -> None:
+        self.db.execute(
+            "INSERT INTO urls(url, failed_at, error) VALUES(?,?,?) "
+            "ON CONFLICT(url) DO UPDATE SET failed_at=excluded.failed_at, error=excluded.error",
+            (url, self.now(), error[:500]))
+
+    def url_failed_at(self, url: str) -> float | None:
+        row = self.db.execute("SELECT failed_at FROM urls WHERE url=?", (url,)).fetchone()
+        return row["failed_at"] if row else None
+
+    # ------------------------------------------------------------ torrents
+    def get(self, infohash: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM torrents WHERE infohash=?", (infohash.lower(),)).fetchone()
+        return dict(row) if row else None
+
+    def all(self, status: str | None = None) -> list[dict]:
+        if status:
+            rows = self.db.execute("SELECT * FROM torrents WHERE status=? ORDER BY name", (status,))
+        else:
+            rows = self.db.execute("SELECT * FROM torrents ORDER BY status, name")
+        return [dict(r) for r in rows]
+
+    def upsert(self, infohash: str, **fields) -> None:
+        """Insert a row or update the given fields. Never lowers a known size to NULL."""
+        ih, now = infohash.lower(), self.now()
+        existing = self.get(ih)
+        fields = {k: v for k, v in fields.items() if not (k == "size" and v is None and existing)}
+        fields["updated_at"] = now
+        if existing is None:
+            fields.setdefault("status", "candidate")
+            fields.setdefault("first_seen", now)
+            cols = ["infohash"] + list(fields)
+            self.db.execute(f"INSERT INTO torrents({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                            [ih] + list(fields.values()))
+            if fields["status"] == "candidate":
+                self.event(ih, "candidate", "first seen in a feed")
+        else:
+            sets = ",".join(f"{k}=?" for k in fields)
+            self.db.execute(f"UPDATE torrents SET {sets} WHERE infohash=?", list(fields.values()) + [ih])
+
+    def set_status(self, infohash: str, status: str, detail: str = "", **fields) -> None:
+        old = self.get(infohash)
+        self.upsert(infohash, status=status, **fields)
+        if old is None or old["status"] != status:
+            self.event(infohash, status, detail or (f"was {old['status']}" if old else ""))
+
+    def set_seeders(self, infohash: str, n: int | None) -> None:
+        self.upsert(infohash, seeders=n, seeders_at=self.now())
+
+    def blocked(self, infohash: str, cooldown: float) -> str | None:
+        """Why this torrent must not be added again now, or None."""
+        row = self.get(infohash)
+        if row is None or row["status"] != "removed":
+            return None
+        if row["removed_reason"] in REMOVED_BY_ALLOCATOR:
+            if self.now() - (row["removed_at"] or 0) < cooldown:
+                return f"removed {row['removed_reason']}, cooling down"
+            return None
+        return row["removed_reason"] or "removed"
+
+    def forget_removal(self, infohash: str) -> bool:
+        row = self.get(infohash)
+        if row is None or row["status"] != "removed":
+            return False
+        self.upsert(infohash, status="candidate", removed_at=None, removed_reason=None)
+        self.event(infohash, "allowed", "removal cleared by hand")
+        return True
+
+    # ------------------------------------------------------------ events / kv
+    def event(self, infohash: str | None, event: str, detail: str = "") -> None:
+        self.db.execute("INSERT INTO events(at, infohash, event, detail) VALUES(?,?,?,?)",
+                        (self.now(), infohash, event, detail))
+
+    def events(self, limit: int = 50) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT e.*, t.name FROM events e LEFT JOIN torrents t USING(infohash) "
+            "ORDER BY e.id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def get_kv(self, key: str, default=None):
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_kv(self, key: str, value) -> None:
+        self.db.execute("INSERT INTO kv(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value", (key, json.dumps(value)))
+
+    def summary(self) -> dict:
+        rows = self.db.execute("SELECT status, COUNT(*) n, COALESCE(SUM(size),0) bytes "
+                               "FROM torrents GROUP BY status").fetchall()
+        return {r["status"]: {"count": r["n"], "bytes": r["bytes"]} for r in rows}
+
+
+class _Tx:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        self.db.execute("BEGIN")
+        return self.db
+
+    def __exit__(self, exc_type, *_):
+        self.db.execute("ROLLBACK" if exc_type else "COMMIT")
+        return False

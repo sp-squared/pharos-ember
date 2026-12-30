@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:academictorrents="http://academictorrents.com/" version="2.0">
+<channel>
+<title>Text - Academic Torrents</title>
+<item>
+<title>Stack Exchange Data Dump (2026-09-30) (Dataset)</title>
+<description>This data dump is sourced from the various sites in the Stack Exchange network.</description>
+<link>https://academictorrents.com/download/c32cdd0306ee7717cd63f98f8df6486af55f79c8</link>
+</item>
+<item>
+<title>Some Paper (Paper)</title>
+<description>A paper.</description>
+<link>https://academictorrents.com/download/794176de24c33cc0e8b629b45a746cd870f3e95f</link>
+</item>
+</channel>
+</rss>

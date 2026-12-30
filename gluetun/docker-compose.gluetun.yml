@@ -1,0 +1,80 @@
+# Gluetun VPN gateway: additions on top of the node's docker-compose.yml.
+#
+# The main file already runs qBittorrent and the archive controller with
+# network_mode "service:gluetun". This file finishes the VPN layer:
+#   - requires the WireGuard settings, so a missing key stops "up" with a
+#     clear message instead of starting a tunnel that never connects
+#   - names the tunnel tun0, which port-sync binds qBittorrent to
+#   - provider port forwarding: Gluetun writes the forwarded port to a file,
+#     and port-sync sets qBittorrent's listening port to it
+#   - publishes 8080 (qBittorrent WebUI). The Torznab indexer (9090) is
+#     off the VPN and publishes its own port.
+#     Behind a VPN, peers reach you through the forwarded port inside the
+#     tunnel, so 6881 on your own router does nothing and isn't published.
+#   - restarts qBittorrent and the controller whenever Compose recreates
+#     Gluetun, because they lose their network when it goes away
+#
+# Run from the node's top folder:
+#   docker compose -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml up -d
+#
+# Keys come from .env only; never write them in this file.
+# Needs Docker Compose 2.24 or newer (for "!override").
+
+services:
+  gluetun:
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER:?set VPN_SERVICE_PROVIDER in .env}
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:?set WIREGUARD_PRIVATE_KEY in .env}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:?set WIREGUARD_ADDRESSES in .env}
+      - WIREGUARD_PRESHARED_KEY=${WIREGUARD_PRESHARED_KEY:-}
+      - SERVER_CITIES=${SERVER_CITIES:-}
+      - VPN_INTERFACE=tun0
+      # Only ProtonVPN, PIA, PrivateVPN and Perfect Privacy forward a port.
+      - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - PORT_FORWARD_ONLY=${PORT_FORWARD_ONLY:-off}
+      - VPN_PORT_FORWARDING_STATUS_FILE=/gluetun/forwarded_port
+    volumes:
+      - ${DATA_DIR:?set DATA_DIR in .env}/gluetun:/gluetun
+    ports: !override
+      - "${WEBUI_BIND:-127.0.0.1}:8080:8080"          # qBittorrent WebUI
+    # The image has its own healthcheck: healthy once the tunnel is up.
+
+  qbittorrent:
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  archive-controller:
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+
+  # Keeps qBittorrent bound to tun0 and listening on the forwarded port.
+  port-sync:
+    image: curlimages/curl:latest
+    container_name: alexandria-port-sync
+    network_mode: "service:gluetun"
+    entrypoint: ["/bin/sh", "/port-sync.sh"]
+    environment:
+      - QBIT_URL=http://localhost:8080
+      - QBIT_USER=${QBIT_USER:-admin}
+      - QBIT_PASS=${QBIT_PASS:?set QBIT_PASS in .env}
+      - VPN_IF=tun0
+      - PORT_FILE=/gluetun/forwarded_port
+      - SYNC_INTERVAL_SECONDS=60
+    volumes:
+      - ./gluetun/port-sync.sh:/port-sync.sh:ro
+      - ${DATA_DIR}/gluetun:/gluetun:ro
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+      qbittorrent:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 32M
+    restart: unless-stopped

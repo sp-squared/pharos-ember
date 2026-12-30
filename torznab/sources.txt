@@ -1,0 +1,30 @@
+# Catalog sources for the Torznab indexer. One per line: `<type> <argument>`.
+# `#` starts a comment. Only list public-domain or openly licensed collections.
+# Edit, then restart the container (or wait for the next refresh).
+#
+#   gutenberg <pg_catalog.csv url>        Project Gutenberg books (torrents made on request)
+#   kiwix <OPDS or library XML url>       Kiwix ZIM files (offline Wikipedia, Wikibooks, ...)
+#   ia <advancedsearch query>             Internet Archive items; aim queries at
+#                                         public-domain collections, not all of IA
+#   at-collection <collection .xml url>   an Academic Torrents collection; only one
+#                                         whose items you checked are openly licensed
+#   torrent <url or magnet> | title | kind | licence | size
+#                                         one hand-picked torrent; kind is book,
+#                                         audiobook, audio, movie, software, dataset,
+#                                         zim or other; size (e.g. 12 GB) is needed
+#                                         for a magnet link
+
+# Project Gutenberg: about 75,000 public-domain books. Gutenberg asks that the
+# catalog be fetched no more than once a day; the default refresh is weekly.
+gutenberg https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv
+
+# Kiwix: every ZIM in the official catalog (each has a .torrent)
+kiwix https://library.kiwix.org/catalog/v2/entries
+
+# Internet Archive: LibriVox public-domain audiobooks, and Prelinger's
+# public-domain films. IA_MAX_ITEMS caps how many items each line imports.
+ia collection:librivoxaudio AND mediatype:audio
+ia collection:prelinger AND mediatype:movies
+
+# Academic Torrents: hand-picked items with a known open licence
+torrent https://academictorrents.com/download/c32cdd0306ee7717cd63f98f8df6486af55f79c8 | Stack Exchange Data Dump (2026-09-30) | dataset | CC BY-SA 4.0

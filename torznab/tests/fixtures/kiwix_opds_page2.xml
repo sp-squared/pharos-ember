@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
+  <totalResults>3</totalResults>
+  <startIndex>2</startIndex>
+  <entry>
+    <id>urn:uuid:77777777-2222-3333-4444-555555555555</id>
+    <title>Wikivoyage</title>
+    <updated>2026-12-01T00:00:00Z</updated>
+    <summary>The free worldwide travel guide</summary>
+    <language>eng</language>
+    <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim" href="https://download.kiwix.org/zim/wikivoyage/wikivoyage_en_all_maxi_2026-12.zim.meta4" length="1000000000"/>
+  </entry>
+</feed>
