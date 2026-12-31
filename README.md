@@ -82,7 +82,63 @@ the fewest of them; see [Node manifest](#node-manifest-sharing-with-other-nodes)
 unfinished torrents that pushed it over and restarts them once they fit
 (`OVER_QUOTA_ACTION`). Removing well-seeded torrents to make room is off
 unless you set `PRUNE_WELL_SEEDED=true`, and torrents tagged `alexandria-keep`
-(or listed with `keep ` in `feeds.txt`) are never stopped or removed.
+(or listed with `keep ` in `feeds.txt`) are never stopped or removed. See
+[Rotation, collections and rare torrents in IPFS](#rotation-collections-and-rare-torrents-in-ipfs).
+
+### Rotation, collections and rare torrents in IPFS
+
+**Rotation** (`PRUNE_WELL_SEEDED`). When a dying torrent, one with 1 to
+`PRUNE_FOR_SEEDERS` (2) seeders, doesn't fit in what's left of the quota, the
+controller can remove finished torrents that have at least `PRUNE_SEEDERS`
+(10) seeders elsewhere to make room, most-seeded first, and only as many as
+it needs. Before removing one it reads the torrent's trackers in qBittorrent:
+at least one must be working now and report that many seeders, so a dead
+tracker's old count never gets a torrent deleted. A torrent with 0 seeders
+never makes room (nothing could download it). It never removes torrents
+pinned with `keep`, seed kits, torrents you put in its category by hand, or
+torrents it pinned in IPFS. A removed torrent stays out for
+`REMOVED_COOLDOWN_DAYS` (30) and can come back after that if it becomes rare.
+
+- `false` (default): never removes anything to make room.
+- `dry-run`: logs what it would remove, once a day per torrent, and removes
+  nothing. Try this first.
+- `true`: removes.
+
+`python app.py evictions` lists every torrent removed to make room or for the
+quota (and, in dry-run, what it would remove), with the seeder count and size.
+
+**Collections** in `feeds.txt`. A line `collection NAME SIZE` gives the
+sources under it, up to the next collection line, at most SIZE: a share of
+`MAX_STORAGE_GB` (`60%`) or a size (`200GB`, `1.5TB`). Once a collection's
+torrents take up that much, nothing more is added from it, so a huge Kiwix
+catalog can't starve a small book collection. When a dying torrent doesn't
+fit because its own collection is full, rotation only removes torrents from
+that same collection. Lines above the first collection line belong to none.
+Collections only limit what is added; lowering one never deletes anything
+(the torrents already there stay, and the collection waits until it is under
+its size). A magnet's size is only known once it starts, so it can take a
+collection a little over. `python app.py collections` shows each one's size
+and use. A collection line it can't read is logged, and the sources under it
+are skipped until it is fixed, so a typo never lifts a limit.
+
+**Rare torrents in IPFS** (`IPFS_PIN_RARE=true`, off by default). Many old
+Internet Archive and open-data torrents have dead trackers. The controller
+reads each finished torrent's trackers through qBittorrent's API at most once
+every `SWARM_CHECK_HOURS` (24) and counts it as rare when no tracker works and
+DHT/PeX show few seeders, or when every count is `IPFS_RARE_SEEDERS` (2) or
+fewer. It then pins it in Kubo by reference (the same filestore as the seed
+kits: Kubo indexes the library files, it doesn't copy them) and lists its CID
+in the node manifest, so any IPFS node or gateway can fetch it even if the
+swarm is gone. One a cycle (`IPFS_PIN_PER_CYCLE`), each at most
+`IPFS_PIN_ITEM_MAX_GB` (20) and `IPFS_PIN_TOTAL_MAX_GB` (200) in all, because
+Kubo reads every byte once. A pinned torrent is never rotated out, and if it
+leaves qBittorrent anyway its pin is removed. `python app.py list` marks
+pinned ones `ipfs`.
+
+qBittorrent's API has no swarm-wide DHT count: its DHT and PeX rows count
+the peers it is connected to now, and a finished torrent rarely stays
+connected to other seeders. So DHT can show a swarm is alive, but zero there
+doesn't prove it's dead; working trackers decide when there are any.
 
 ## Node manifest (sharing with other nodes)
 
@@ -580,8 +636,13 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `MIN_FREE_GB` | 20 | always leave this much free on the drive |
 | `DISK_FLOOR_GB` | 10 | hard stop (see Low disk space); 0 = off |
 | `CHECK_INTERVAL_SECONDS` | 3600 | how often the controller runs |
-| `PRUNE_WELL_SEEDED` | false | remove finished torrents with at least `PRUNE_SEEDERS` seeders to make room for rarer ones |
+| `PRUNE_WELL_SEEDED` | false | `true`: remove finished torrents with at least `PRUNE_SEEDERS` seeders to make room for dying ones; `dry-run`: only log it |
 | `PRUNE_SEEDERS` | 10 | what counts as well seeded |
+| `PRUNE_FOR_SEEDERS` | 2 | only torrents with 1 to this many seeders make room |
+| `IPFS_PIN_RARE` | false | pin rare finished torrents in IPFS by reference |
+| `IPFS_RARE_SEEDERS` | 2 | what counts as rare |
+| `IPFS_PIN_ITEM_MAX_GB`, `IPFS_PIN_TOTAL_MAX_GB`, `IPFS_PIN_PER_CYCLE` | 20, 200, 1 | caps on that pinning |
+| `SWARM_CHECK_HOURS` | 24 | how often each torrent's trackers are read for it |
 | `OVER_QUOTA_ACTION` | stop | over the quota: `stop` unfinished torrents, `remove` them (and well-seeded finished ones), or `none` |
 | `TORZNAB_API_KEY` | | key Prowlarr uses for the indexer (required) |
 | `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine (opens the search page to your LAN too) |
@@ -603,7 +664,7 @@ limits off, and the speed limits above). Set `CONFIGURE_QBIT=false` on the contr
 
 ```bash
 pip install requests defusedxml libzim pytest
-(cd controller && python -m pytest -q)        # 73 tests
+(cd controller && python -m pytest -q)        # 174 tests
 (cd torznab && python -m pytest -q)           # 40 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
