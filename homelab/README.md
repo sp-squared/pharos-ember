@@ -28,22 +28,24 @@ pinned to the same versions as the main stack:
 
 | Service | Image |
 |---|---|
-| controller, and the one-shot `setup` | `ghcr.io/sp-squared/pharos-ember-controller:0.1.0` |
+| controller | `ghcr.io/sp-squared/pharos-ember-controller:0.1.0` |
 | search page and Torznab | `ghcr.io/sp-squared/pharos-ember-torznab:0.1.0` |
 | Gluetun, qBittorrent, Kiwix reader, Kubo | upstream, as in `docker-compose.yml` |
 
-So before anyone can install them: the images workflow merged, this
-branch merged (the controller image needs `qbit_preseed.py`), a `v0.1.0`
+So before anyone can install them: a `v0.1.0`
 tag pushed (the workflow publishes `:0.1.0` from it), and both packages set
 to public on GitHub. Umbrel also wants each image pinned by sha256 digest in
 its compose file once published.
 
-The upstream reader and Kubo images don't have this repo's scripts, so the
-templates write them in: the reader runs `kiwix/reader.sh` as its entrypoint,
-Kubo's entrypoint puts `ipfs/init.sh` into its start-up folder and then
-starts Kubo as its image does, and `setup` writes a starting `feeds.txt`.
-`python homelab/check_templates.py sync` copies the three files in again after
-they change; CI fails while a template differs from them.
+The upstream images don't have this repo's scripts, and the stores can't
+mount files from it, so the templates write them in: the reader runs
+`kiwix/reader.sh` as its entrypoint; Kubo's entrypoint puts `ipfs/init.sh`
+into its start-up folder and then starts Kubo as its image does;
+qBittorrent's entrypoint runs `qbittorrent/webui_login.py` and then the
+image's `/init`, as the main stack does; and the controller's command writes
+a starting `feeds.txt`. `python homelab/check_templates.py sync` copies the
+four files in again after they change; CI fails while a template differs
+from them.
 
 ## The VPN fails closed
 
@@ -70,15 +72,15 @@ where a NAS is used; qBittorrent's WebUI has its password, Torznab its key.
 
 ## First start without a terminal
 
-On the main stack you run `qbittorrent/setup_qbittorrent.py` once. The
-templates can't, so a one-shot `setup` service runs
-`controller/qbit_preseed.py` before qBittorrent starts: it writes
-qBittorrent's settings file with the WebUI login (QBIT_PASS, stored as
-qBittorrent stores it), downloads in `complete/` and `incomplete/`, and
-BitTorrent bound to the tunnel (tun0). A password changed later in the WebUI
-stays. `setup` also writes a starting `feeds.txt` into the settings folder
-the first time (a copy of this repo's); edit it there, and add `peers.txt`
-beside it for node sharing.
+As on the main stack, qBittorrent's container writes the WebUI login from
+QBIT_USER / QBIT_PASS into its settings before it starts
+(`qbittorrent/webui_login.py`), and the controller applies the archival
+settings and its VPN guard binds qBittorrent to the tunnel. The first time,
+the controller's command also writes a starting `feeds.txt` (this repo's,
+with its starter books) into the settings folder; edit it there, and add
+`peers.txt` beside it for node sharing. The controller refuses an empty or
+placeholder QBIT_PASS, and the search page an empty or placeholder Torznab
+key, so a template with those left blank doesn't start.
 
 ## Installing
 
@@ -142,14 +144,11 @@ Nothing here has been submitted. What each asks for, from their own pages
 ## Not tested yet
 
 - No published images exist yet, so no template has been installed on a real
-  CasaOS, Umbrel or Unraid box. The `setup` command and Kubo's entrypoint
-  were run in their images here (feeds.txt written, login set, Kubo's
-  gateway on 8082); the Kiwix image couldn't be pulled here. `docker compose config` accepts all three, and
+  CasaOS, Umbrel or Unraid box. The controller's command and Kubo's
+  entrypoint were run in their images here (feeds.txt written, Kubo's
+  gateway on 8082); the qBittorrent and Kiwix images couldn't be pulled here. `docker compose config` accepts all three, and
   `check_templates.py` checks the rules above.
-- `qbit_preseed.py` was checked against qBittorrent 4.6.3 (login accepted,
-  wrong password refused, settings read back); the templates run
-  linuxserver's qBittorrent 5.3.2.
-- Whether CasaOS honours `depends_on` conditions (setup before
+- Whether CasaOS honours `depends_on` conditions (the controller after
   qBittorrent) and runs Umbrel's `hooks/pre-start` with `UMBREL_ROOT` set
   needs a real box.
 - The Unraid 8 Compose package fields come from CA's field reference; how

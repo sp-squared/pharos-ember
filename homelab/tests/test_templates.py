@@ -45,7 +45,8 @@ def set_env(svc, key, value):
     (lambda s: s["gluetun"].setdefault("ports", []).append("5001:5001"), "Kubo's API"),
     (lambda s: s["torznab"].update(build="./torznab"), "builds an image"),
     (lambda s: s["qbittorrent"].update(image="lscr.io/linuxserver/qbittorrent:latest"), "main stack pins"),
-    (lambda s: s["qbittorrent"]["depends_on"].pop("setup"), "wait for setup"),
+    (lambda s: s["qbittorrent"]["environment"].pop() if isinstance(s["qbittorrent"]["environment"], list)
+     else s["qbittorrent"]["environment"].pop("QBIT_PASS"), "QBIT_PASS"),
     (lambda s: set_env(s["archive-controller"], "QBIT_PASS", "something-else"), "different QBIT_PASS"),
 ])
 def test_a_broken_template_is_caught(compose, change, message):
@@ -137,6 +138,9 @@ def test_compose_turns_the_scripts_back_into_the_repos(tmp_path):
     kubo = doc["services"]["ipfs"]["entrypoint"][2].replace("$$", "$")
     assert (ct.ROOT / "ipfs/init.sh").read_text() in kubo
     assert kubo.endswith(ct.KUBO_START)
-    setup = doc["services"]["setup"]["command"][2].replace("$$", "$")
-    assert (ct.ROOT / "feeds.txt").read_text() in setup
-    assert setup.rstrip().endswith("exec python qbit_preseed.py /qbit-config")
+    controller = doc["services"]["archive-controller"]["command"][2].replace("$$", "$")
+    assert (ct.ROOT / "feeds.txt").read_text() in controller
+    assert controller.rstrip().endswith("exec python app.py")
+    qbit = doc["services"]["qbittorrent"]["entrypoint"][2].replace("$$", "$")
+    assert (ct.ROOT / "qbittorrent/webui_login.py").read_text() in qbit
+    assert qbit.rstrip().endswith("exec /init")

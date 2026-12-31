@@ -2,8 +2,9 @@
 """Check the homelab templates against each other and the main stack.
 
     python homelab/check_templates.py                 check everything (CI runs this)
-    python homelab/check_templates.py sync            copy kiwix/reader.sh, ipfs/init.sh and
-                                                      feeds.txt into the templates
+    python homelab/check_templates.py sync            copy kiwix/reader.sh, ipfs/init.sh,
+                                                      qbittorrent/webui_login.py and feeds.txt
+                                                      into the templates
     python homelab/check_templates.py release COMMIT  put COMMIT (full 40-character
                                                       hash) in the Unraid template
 
@@ -13,11 +14,11 @@ What it holds them to:
     Gluetun's network, publish no ports of their own, and no template carries
     a working VPN key (each must be filled in by the person installing it)
   - Kubo's API (5001) is never published
-  - qBittorrent starts only after `setup` wrote its login, and setup and the
-    controller use the same password
-  - the scripts written into the upstream reader and Kubo images, and the
-    starting feeds.txt, are exactly this repo's kiwix/reader.sh, ipfs/init.sh
-    and feeds.txt (`sync` copies them in)
+  - qBittorrent and the controller use the same QBIT_PASS
+  - the scripts written into the upstream reader, Kubo and qBittorrent
+    images, and the controller's starting feeds.txt, are exactly this repo's
+    kiwix/reader.sh, ipfs/init.sh, qbittorrent/webui_login.py and feeds.txt
+    (`sync` copies them in)
   - the pharos-ember images carry one tag, equal to each store's app
     version; third-party images that differ from the main stack's pins are
     reported as warnings
@@ -126,16 +127,12 @@ def check_compose(name: str, doc: dict, pinned: set[str]) -> list[str]:
             errs.append(f"{name}: custom VPN provider without a WireGuard config folder")
     elif gl.get("VPN_SERVICE_PROVIDER", "") not in ("",) and "${" not in gl.get("VPN_SERVICE_PROVIDER", ""):
         errs.append(f"{name}: VPN_SERVICE_PROVIDER is set; leave it for the installer")
-    qb = services["qbittorrent"]
-    init = (qb.get("depends_on") or {}).get("setup") if isinstance(qb.get("depends_on"), dict) else None
-    if not init or init.get("condition") != "service_completed_successfully":
-        errs.append(f"{name}: qbittorrent must wait for setup (service_completed_successfully)")
-    if "setup" in services:
-        a = env_of(services["setup"]).get("QBIT_PASS", "")
-        b = env_of(services["archive-controller"]).get("QBIT_PASS", "")
-        same = a == b or (re.sub(r":\?[^}]*", "", a) == b)
-        if not same:
-            errs.append(f"{name}: setup and archive-controller use different QBIT_PASS ({a!r}, {b!r})")
+    a = env_of(services["qbittorrent"]).get("QBIT_PASS")
+    b = env_of(services["archive-controller"]).get("QBIT_PASS", "")
+    if a is None:
+        errs.append(f"{name}: qbittorrent has no QBIT_PASS for its login")
+    elif not (a == b or re.sub(r":\?[^}]*", "", a) == b):
+        errs.append(f"{name}: qbittorrent and archive-controller use different QBIT_PASS ({a!r}, {b!r})")
     return errs
 
 
@@ -203,15 +200,18 @@ def inline_scripts() -> dict[tuple[str, str], list[str]]:
     reader = _escaped("kiwix/reader.sh")
     kubo = ("cat > /container-init.d/050-pharos-ember.sh <<'PHAROS_INIT'\n" + _escaped("ipfs/init.sh")
             + "PHAROS_INIT\nchmod 755 /container-init.d/050-pharos-ember.sh\n" + KUBO_START)
-    setup = ("if [ -d /config ] && [ ! -e /config/feeds.txt ]; then\n"
-             "cat > /config/feeds.txt <<'PHAROS_FEEDS'\n" + _escaped("feeds.txt") + "PHAROS_FEEDS\n"
-             'chown "$${PUID:-1000}:$${PGID:-1000}" /config/feeds.txt || true\n'
-             'echo "setup: wrote a starting feeds.txt; edit it to choose what this node seeds"\n'
-             "fi\n"
-             "exec python qbit_preseed.py /qbit-config\n")
+    controller = ("if [ -d /config ] && [ ! -e /config/feeds.txt ]; then\n"
+                  "cat > /config/feeds.txt <<'PHAROS_FEEDS'\n" + _escaped("feeds.txt") + "PHAROS_FEEDS\n"
+                  'chown "$${PUID:-1000}:$${PGID:-1000}" /config/feeds.txt || true\n'
+                  'echo "wrote a starting feeds.txt; edit it to choose what this node seeds"\n'
+                  "fi\n"
+                  "exec python app.py\n")
+    qbit = ("cat > /tmp/webui_login.py <<'PHAROS_LOGIN'\n" + _escaped("qbittorrent/webui_login.py")
+            + "PHAROS_LOGIN\npython3 /tmp/webui_login.py\nexec /init\n")
     return {("kiwix-reader", "entrypoint"): ["/bin/sh", "-c", reader],
             ("ipfs", "entrypoint"): ["/bin/sh", "-c", kubo],
-            ("setup", "command"): ["/bin/sh", "-c", setup]}
+            ("qbittorrent", "entrypoint"): ["/bin/sh", "-c", qbit],
+            ("archive-controller", "command"): ["/bin/sh", "-c", controller]}
 
 
 def check_inline(name: str, doc: dict) -> list[str]:
