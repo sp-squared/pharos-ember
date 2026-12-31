@@ -1,4 +1,14 @@
+<p align="center">
+  <img src="./assets/logo.png" alt="Pharos Ember Logo" width="220" />
+</p>
+
 # Pharos Ember (Ⲫⲁⲣⲟⲥ Ⲉⲙⲃⲉⲣ)
+
+A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN and serves them offline through Kiwix.
+
+<p align="center">
+  <img src="./assets/library-server.png" alt="Pharos Ember Digital Lighthouse Server" width="750" />
+</p>
 
 A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN
 and serves them offline through Kiwix.
@@ -75,6 +85,12 @@ unfinished torrents that pushed it over and restarts them once they fit
 (`OVER_QUOTA_ACTION`). Removing well-seeded torrents to make room is off
 unless you set `PRUNE_WELL_SEEDED=true`, and torrents tagged `alexandria-keep`
 (or listed with `keep ` in `feeds.txt`) are never stopped or removed.
+
+## Node manifest (sharing with other nodes)
+
+![Pharos Ember Node Network Status](./assets/scroll-status.png)
+
+Each cycle the controller also writes `node-manifest.json` in its state volume...
 
 ## Setup
 
