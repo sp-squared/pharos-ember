@@ -99,6 +99,14 @@ class Qbit:
     def start(self, hashes: list[str]) -> None:
         self._state_call("start", "resume", hashes)
 
+    def add_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/addTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
+
+    def remove_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/removeTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
+
     def delete(self, hashes: list[str], delete_files: bool = True) -> None:
         self._call("POST", "torrents/delete",
                    data={"hashes": "|".join(hashes), "deleteFiles": str(delete_files).lower()})

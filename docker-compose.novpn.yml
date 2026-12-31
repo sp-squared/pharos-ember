@@ -17,6 +17,7 @@ services:
     network_mode: !reset null
     environment:
       - QBIT_URL=http://qbittorrent:8080
+      - VPN_GUARD=false          # no tunnel to check
 
   ipfs:
     network_mode: !reset null

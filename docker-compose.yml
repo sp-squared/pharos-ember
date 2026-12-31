@@ -31,6 +31,7 @@ services:
       - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:-}
       - SERVER_COUNTRIES=${SERVER_COUNTRIES:-}
       - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - VPN_INTERFACE=tun0                         # the controller's VPN guard and port-sync check this name
       - TZ=${TZ:-America/Los_Angeles}
     # Every container on gluetun's network shares these ports, so they are
     # published here and nowhere else.
@@ -123,6 +124,11 @@ services:
       - FEDERATION_TARGET_COPIES=${FEDERATION_TARGET_COPIES:-3}
       - PEER_IMPORT_MAX_GB=${PEER_IMPORT_MAX_GB:--1}
       - PEER_IMPORT_MAX_PER_CYCLE=${PEER_IMPORT_MAX_PER_CYCLE:-5}
+      # VPN guard (controller/vpnguard.py): stops every torrent while the
+      # tunnel is down and starts them again when it's back
+      - VPN_GUARD=${VPN_GUARD:-true}
+      - VPN_INTERFACE=tun0
+      - VPN_GUARD_GRACE_SECONDS=${VPN_GUARD_GRACE_SECONDS:-30}
       # rare torrents pinned in IPFS by reference (controller/rarepin.py)
       - IPFS_PIN_RARE=${IPFS_PIN_RARE:-false}
       - IPFS_RARE_SEEDERS=${IPFS_RARE_SEEDERS:-2}

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks the Gluetun tunnel and kill switch. Run from the node's top folder
-# after "docker compose ... up -d". It briefly cuts the tunnel (test 3) and
-# restarts the containers that share Gluetun's network (test 4).
+# after "docker compose ... up -d". It briefly cuts the tunnel (test 3),
+# restarts the containers that share Gluetun's network (test 4), and asks the
+# controller's VPN guard what it sees (test 5).
 set -u
 VPN=${VPN:-alexandria-vpn}
 QB=${QB:-alexandria-p2p}
@@ -61,6 +62,18 @@ NEW_IP=""
 wait_online && NEW_IP=$(qb_ip)
 if [ -n "$NEW_IP" ] && [ "$NEW_IP" != "$HOST_IP" ]; then ok "back online through the VPN ($NEW_IP)"
 else bad "qBittorrent has no VPN network after the restart"; fi
+
+echo "== 5. Does the controller's VPN guard see the tunnel?"
+CTRL=${CTRL:-alexandria-controller}
+i=0
+until docker exec "$CTRL" python app.py vpn >/tmp/pharos-vpn-guard.txt 2>&1; do
+  i=$((i+1)); [ $i -gt 12 ] && break; sleep 10      # the guard needs a check or two after test 4
+done
+sed 's/^/      /' /tmp/pharos-vpn-guard.txt
+if grep -q '^tunnel: *up' /tmp/pharos-vpn-guard.txt && grep -q 'bound to tun0' /tmp/pharos-vpn-guard.txt; then
+  ok "the guard sees the tunnel up and qBittorrent bound to tun0"
+else bad "the guard reports a problem (docker logs $CTRL)"; fi
+rm -f /tmp/pharos-vpn-guard.txt
 
 echo
 echo "$pass passed, $fail failed"

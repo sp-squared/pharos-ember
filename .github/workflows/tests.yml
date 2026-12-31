@@ -129,6 +129,14 @@ jobs:
           check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
                 -f gluetun/tailscale/docker-compose.tailscale.yml
 
+      - name: Check that web pages and APIs stay on 127.0.0.1 by default
+        # Renders each combination again and fails on any web port published
+        # beyond loopback (or a Tailscale 100.x address); the self-test proves
+        # a 0.0.0.0 would be caught.
+        run: |
+          python3 .github/scripts/check_binds.py --self-test \
+            --env-file .env.example --env-file "$RUNNER_TEMP/ci.env"
+
       - name: Check the exit node's Compose file
         # Its own project and .env. The node's WIREGUARD_* and TS_AUTHKEY in
         # the shell must not reach it, and a missing key must stop it.
