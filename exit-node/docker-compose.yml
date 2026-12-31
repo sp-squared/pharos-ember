@@ -1,0 +1,77 @@
+# Optional: a Tailscale exit node whose traffic leaves through its own VPN
+# tunnel. Your phone or laptop picks it as its exit node in the Tailscale
+# app, and its internet traffic then goes out through the VPN, wherever the
+# device is.
+#
+# This is its own Compose project (pharos-exit), apart from the Pharos Ember
+# node. It has its own Gluetun container and needs its OWN WireGuard key:
+# never reuse the key in the node's .env, or the two tunnels keep knocking
+# each other offline. Tailscale runs inside this Gluetun's network here,
+# which the node's own Gluetun must never do (see gluetun/NOTES.md).
+#
+# Settings come from exit-node/.env (copy .env.example). Its names all start
+# with EXIT_, so the node's WIREGUARD_* and TS_AUTHKEY can't slip in from a
+# terminal that has the node's .env loaded. Start it from this folder:
+#   docker compose up -d
+# Steps, the admin-console approval and checks: exit-node/README.md.
+
+name: pharos-exit
+
+services:
+  vpn-gateway:
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
+    container_name: vpn-gateway
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${EXIT_VPN_SERVICE_PROVIDER:-mullvad}
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${EXIT_WIREGUARD_PRIVATE_KEY:?set EXIT_WIREGUARD_PRIVATE_KEY in exit-node/.env}
+      - WIREGUARD_ADDRESSES=${EXIT_WIREGUARD_ADDRESSES:?set EXIT_WIREGUARD_ADDRESSES in exit-node/.env}
+      - SERVER_COUNTRIES=${EXIT_SERVER_COUNTRIES:-}
+      - SERVER_CITIES=${EXIT_SERVER_CITIES:-}
+      # Lets the tailnet's address range (100.64.0.0/10) past Gluetun's
+      # firewall, as in the setup this file was tested with.
+      - FIREWALL_OUTBOUND_SUBNETS=100.64.0.0/10
+      - TZ=${EXIT_TZ:-UTC}
+    volumes:
+      - gluetun-data:/gluetun
+    # Nothing is published: the exit node is reached only through Tailscale.
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 3m
+      start_interval: 5s
+      retries: 3
+    restart: unless-stopped
+
+  ts-exit:
+    image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+    container_name: ts-exit
+    # Gluetun's network is this container's only way out, so everything the
+    # exit node forwards goes through the tunnel or nowhere. No hostname: or
+    # ports: here: Docker refuses both on another container's network.
+    network_mode: "service:vpn-gateway"
+    environment:
+      # Only needed the first time it joins; it signs in from ts-state after.
+      - TS_AUTHKEY=${EXIT_TS_AUTHKEY:-}
+      - TS_HOSTNAME=${EXIT_TS_HOSTNAME:-home-exit}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=true
+      - TS_EXTRA_ARGS=--advertise-exit-node
+    volumes:
+      - ts-state:/var/lib/tailscale
+    # Wait for the tunnel, and restart with Gluetun so Tailscale never sits
+    # on an old Gluetun container's network.
+    depends_on:
+      vpn-gateway:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+
+volumes:
+  gluetun-data:
+  ts-state:

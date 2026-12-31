@@ -154,8 +154,10 @@ Common causes:
 Using a VPN container as a Tailscale *exit node* (so your other devices leave
 the internet through the VPN) is a different setup from remote access. It
 means running Tailscale inside the VPN container's network, which runs into
-the firewall conflict above, so keep it in its own Compose project, apart
-from this node, with its own WireGuard key.
+the firewall conflict above, so it lives in its own Compose project, apart
+from this node, with its own WireGuard key: see `exit-node/README.md`. It
+needs one more WireGuard config from your provider (never this node's key)
+and your approval as an exit node in the Tailscale admin console.
 
 ## What has been tested
 

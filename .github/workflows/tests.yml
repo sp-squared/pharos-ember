@@ -129,6 +129,27 @@ jobs:
           check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
                 -f gluetun/tailscale/docker-compose.tailscale.yml
 
+      - name: Check the exit node's Compose file
+        # Its own project and .env. The node's WIREGUARD_* and TS_AUTHKEY in
+        # the shell must not reach it, and a missing key must stop it.
+        working-directory: exit-node
+        run: |
+          cat > "$RUNNER_TEMP/exit.env" <<'VARS'
+          EXIT_WIREGUARD_PRIVATE_KEY=ci-placeholder
+          EXIT_WIREGUARD_ADDRESSES=10.0.0.2/32
+          EXIT_TS_AUTHKEY=ci-placeholder
+          VARS
+          docker compose --env-file .env.example --env-file "$RUNNER_TEMP/exit.env" config -q
+          out=$(WIREGUARD_PRIVATE_KEY=node-key TS_AUTHKEY=node-key \
+                docker compose --env-file .env.example --env-file "$RUNNER_TEMP/exit.env" config)
+          if echo "$out" | grep -q node-key; then
+            echo "the node's settings leaked into the exit node"; exit 1
+          fi
+          if docker compose --env-file .env.example config -q 2>/dev/null; then
+            echo "an empty WireGuard key was accepted"; exit 1
+          fi
+          echo "ok"
+
       - name: Check shell script syntax
         run: |
           fail=0

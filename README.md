@@ -19,6 +19,7 @@ pharos-ember/
 ├── .env.example              copy to .env
 ├── feeds.txt                 the sources the controller seeds from
 ├── peers.txt                 other Pharos Ember nodes this node reads (node sharing)
+├── exit-node/                optional Tailscale exit node through its own VPN tunnel (see exit-node/README.md)
 ├── gluetun/                  VPN layer: keys, port forwarding, port-sync, optional Tailscale (see gluetun/NOTES.md)
 ├── qbittorrent/              one-time setup script for qBittorrent (see qbittorrent/README.md)
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
@@ -125,6 +126,12 @@ also loads `gluetun/docker-compose.gluetun.yml`. `gluetun/NOTES.md` explains
 port forwarding, `gluetun/verify-vpn.sh` checks that traffic really leaves
 through the VPN, and `gluetun/tailscale/` opens the search page and reader on
 your own devices over Tailscale (see gluetun/NOTES.md).
+
+**Optional exit node:** `exit-node/` runs a Tailscale exit node whose
+traffic leaves through a VPN tunnel of its own, so your phone or laptop can
+use your VPN from anywhere. It's a separate Compose project with its own
+`.env`, needs a second WireGuard key (never the node's) and an approval in
+the Tailscale admin console. See `exit-node/README.md`.
 
 ### 2. Start qBittorrent first and set it up
 
@@ -382,6 +389,7 @@ change a line here.
 | ipfs | `ipfs/kubo` | v0.43.2 | `docker-compose.yml` |
 | port-sync | `curlimages/curl` | 8.24.0 | `gluetun/docker-compose.gluetun.yml` |
 | tailscale (optional) | `tailscale/tailscale` | v1.106.6 | `gluetun/tailscale/docker-compose.tailscale.yml` |
+| exit node (optional) | `qmcgaw/gluetun`, `tailscale/tailscale` | v3.41.4, v1.106.6 | `exit-node/docker-compose.yml` |
 | archive-controller, torznab | `python` (base image) | 3.15.3-slim-trixie | `controller/Dockerfile`, `torznab/Dockerfile` |
 
 Python packages are pinned too, in each `requirements.txt`.
