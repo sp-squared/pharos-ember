@@ -1,0 +1,50 @@
+# End-to-end smoke test: starts the node without the VPN
+# (docker-compose.yml + docker-compose.novpn.yml), feeds it one tiny .torrent
+# of a real .zim and checks the controller's state, the Kiwix reader's reload
+# and the node manifest. Everything it downloads during the test comes from a
+# container on the same Compose network; only the images come from registries.
+# The test itself is .github/smoke/run.sh, which also runs on your own machine.
+name: Smoke test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Read-only token, no secrets (never use pull_request_target).
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: stack without VPN
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # make_fixtures.py writes the test .zim files with libzim (the version
+      # torznab uses); setup_qbittorrent.py and the checks need only Python.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: torznab/requirements.txt
+
+      - name: Install libzim
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r torznab/requirements.txt
+
+      - name: Run the smoke test
+        env:
+          PYTHON: python
+          SMOKE_WORK: ${{ runner.temp }}/smoke
+        run: .github/smoke/run.sh
