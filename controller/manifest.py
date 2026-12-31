@@ -12,7 +12,7 @@ What it holds, on purpose, is only what another node needs:
     items  one per finished torrent: v1 infohash (`ih`), v2 infohash (`ih2`,
            when the torrent has one), size in bytes, the kind of source it
            came from, `keep` when this node pins it, and `cid` for seed kits
-           pinned in IPFS
+           and for rare torrents the controller pinned in IPFS (rarepin.py)
     kits   one per seed kit: name, magnet link, the folder's IPFS CID and the
            SHA-256 of its MANIFEST.sha256
     peers  only with FEDERATION_GOSSIP_SHARE=true: the IPNS addresses of the
@@ -116,12 +116,13 @@ def magnet(v1: str | None, v2: str | None, name: str) -> str:
 
 def build(torrents: list[dict], rows: dict[str, dict], kits: dict[str, dict],
           keep_tag: str, now: float, node: str | None = None,
-          peers: list[str] | None = None) -> dict:
+          pins: dict[str, str] | None = None, peers: list[str] | None = None) -> dict:
     """The manifest for the torrents in the archive category.
 
     torrents  qBittorrent's torrent list for the category
     rows      the controller's database rows by infohash (for `source`, `keep`)
     kits      read_kits(complete_dir)
+    pins      {infohash: CID} of rare torrents pinned in IPFS (rarepin.py)
     peers     addresses to share (FEDERATION_GOSSIP_SHARE), or None to share none
     """
     items, kit_entries = {}, []
@@ -149,6 +150,8 @@ def build(torrents: list[dict], rows: dict[str, dict], kits: dict[str, dict],
             item["keep"] = True
         if kit and kit["cid"]:
             item["cid"] = kit["cid"]
+        elif pins and _CID.match(pins.get((t.get("hash") or "").lower()) or ""):
+            item["cid"] = pins[(t.get("hash") or "").lower()]
         items[v1 or v2] = item
         if kit is not None:
             kit_entries.append({"kit": name, "magnet": magnet(v1, v2, name),

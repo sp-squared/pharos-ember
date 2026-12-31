@@ -1,4 +1,6 @@
-"""Minimal Kubo (IPFS) RPC API client: only the calls node sharing uses.
+"""Minimal Kubo (IPFS) RPC API client: only the calls the controller uses
+(node publishing and sharing, rescue alerts, and pinning rare torrents in
+rarepin.py).
 
 The controller shares gluetun's network with Kubo, so the API is at
 http://localhost:5001, the same place the seed kit script uses. Every call is
@@ -12,8 +14,16 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import urllib.parse
+import uuid
 
 import requests
+
+# The same import settings as seed-kits/seedkit.py (IPIP-499 unixfs-v1-2025),
+# so another node adding the same files gets the same CIDs.
+ADD_SETTINGS = {"cid-version": 1, "raw-leaves": "true", "hash": "sha2-256",
+                "chunker": "size-1048576", "max-file-links": 1024, "trickle": "false"}
 
 
 class KuboError(RuntimeError):
@@ -149,6 +159,51 @@ class Kubo:
         out = self._call("pubsub/peers", {"arg": self.topic_arg(topic)})
         return out.get("Strings") or []
 
+    def add_by_reference(self, local_path: str, kubo_path: str, pin_name: str,
+                         timeout: float = 600) -> str:
+        """Add a file or folder to Kubo, pinned, by reference (filestore,
+        `--nocopy`): Kubo keeps only an index of where each block sits in
+        `kubo_path`, the same files as Kubo sees them (read-only mount).
+        Returns the root CID."""
+        root = os.path.basename(local_path.rstrip("/\\")) or "item"
+        parts = list(_parts(local_path, kubo_path, root))
+        boundary = "pharosember" + uuid.uuid4().hex
+
+        def head(name: str, ctype: str, extra: str = "") -> bytes:
+            return (f"--{boundary}\r\n{extra}Content-Disposition: form-data; name=\"file\"; "
+                    f"filename=\"{urllib.parse.quote(name, safe='')}\"\r\n"
+                    f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+
+        def body():
+            for name, local, abspath in parts:
+                if local is None:
+                    yield head(name, "application/x-directory") + b"\r\n"
+                    continue
+                yield head(name, "application/octet-stream", f"Abspath: {abspath}\r\n")
+                with open(local, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        yield chunk
+                yield b"\r\n"
+            yield f"--{boundary}--\r\n".encode()
+
+        params = {**ADD_SETTINGS, "pin": "true", "pin-name": pin_name, "nocopy": "true",
+                  "wrap-with-directory": "false", "progress": "false"}
+        try:
+            r = self.s.post(f"{self.base}/add", params=params, data=body(), timeout=timeout,
+                            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        except (requests.RequestException, OSError) as exc:
+            raise KuboError(f"add: {exc.__class__.__name__}: {str(exc)[:160]}") from exc
+        if r.status_code >= 400:
+            raise KuboError(f"add: HTTP {r.status_code} {r.text.strip()[:200]}")
+        for line in r.text.splitlines():
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if obj.get("Name") == root and obj.get("Hash"):
+                return obj["Hash"]
+        raise KuboError(f"add: Kubo gave no CID for {root}")
+
 
 def multibase_decode(value: str) -> bytes:
     """Decode the multibase strings Kubo's PubSub API returns (base64url, `u`)."""
@@ -156,3 +211,24 @@ def multibase_decode(value: str) -> bytes:
         raise ValueError("not base64url multibase")
     body = value[1:]
     return base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+
+
+def _parts(local_path: str, kubo_path: str, root: str):
+    """(name in the upload, local file or None for a folder, Kubo's path),
+    folders before what is in them, in a stable order. Links are skipped."""
+    if os.path.isfile(local_path):
+        yield root, local_path, kubo_path
+        return
+    yield root, None, None
+    for dirpath, dirnames, filenames in os.walk(local_path):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+        rel = os.path.relpath(dirpath, local_path).replace(os.sep, "/")
+        prefix = root if rel == "." else f"{root}/{rel}"
+        kprefix = kubo_path if rel == "." else f"{kubo_path}/{rel}"
+        if rel != ".":
+            yield prefix, None, None
+        for f in sorted(filenames):
+            p = os.path.join(dirpath, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            yield f"{prefix}/{f}", p, f"{kprefix}/{f}"
