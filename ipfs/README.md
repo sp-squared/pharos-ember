@@ -46,6 +46,23 @@ controller's quota and pins already work with them. IPFS is the second way in.
   VPN), and a memory budget for peer connections (`IPFS_MAX_MEMORY`). The
   first start uses Kubo's `server` profile, so it never dials or announces
   private addresses.
+- **Survives Gluetun restarts.** If Gluetun restarts without Compose (`docker
+  restart alexandria-vpn`, a crash, or Docker Desktop restarting), Kubo can be
+  left in the old network namespace. Its own healthcheck still passes and the
+  WebUI page can load from cache, but ports 5001/8082 on your PC forward into
+  Gluetun's new namespace where nothing is listening, so the WebUI reports
+  "Could not connect to the Kubo RPC" (and suggests CORS settings) and gateway
+  pages may show a cached directory listing while file downloads fail.
+  `ipfs/init.sh` runs a small watchdog that exits Kubo when its network
+  namespace loses its default route for about a minute, letting Docker's
+  restart policy reattach it to Gluetun. You can also restart it right away
+  with `docker restart alexandria-ipfs`.
+- **Path vs. subdomain gateway URLs.** Opening
+  `http://localhost:8082/ipfs/<cid>/` redirects to the origin-isolated form
+  `http://<cid>.ipfs.localhost:8082/`. The root of a folder CID shows an HTML
+  directory listing (names, CIDs and sizes). PDFs and text open in the browser;
+  `.epub` files download, because browsers don't render EPUB natively. To read
+  EPUBs in the browser, use the node's search page on port 9090.
 
 ## Pinning a kit
 

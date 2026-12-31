@@ -1,8 +1,8 @@
 # Gluetun VPN gateway
 
 The VPN layer for the New Alexandria node. qBittorrent, the archive
-controller and port-sync all use `network_mode: "service:gluetun"`, so the
-WireGuard tunnel is their only way out.
+controller, Kubo (IPFS) and port-sync all use `network_mode: "service:gluetun"`,
+so the WireGuard tunnel is their only way out.
 
 ## Files
 
@@ -53,13 +53,18 @@ docker exec alexandria-p2p curl -s https://api.ipify.org; echo         # must di
 docker stop alexandria-vpn
 docker exec alexandria-p2p curl -s --max-time 10 https://api.ipify.org || echo blocked
 docker start alexandria-vpn
-docker restart alexandria-p2p alexandria-controller alexandria-port-sync
+docker restart alexandria-p2p alexandria-controller alexandria-port-sync alexandria-ipfs
 ```
 
 The last line is needed because those containers were attached to the old
 Gluetun container's network. Compose does this for you when *it* recreates
 Gluetun (`restart: true` under `depends_on`), but not after a manual
-`docker stop`/`start`.
+`docker stop`/`start` or `docker restart alexandria-vpn`. Kubo also has its own
+watchdog in `ipfs/init.sh`: once Gluetun's network namespace loses its default
+route for about a minute, Kubo exits so Docker restarts it onto the current
+namespace. If the WebUI says it can't connect to the Kubo RPC and suggests CORS
+settings even though Kubo's container is "healthy", this stale namespace is
+usually the cause.
 
 ## Port forwarding (incoming peers)
 
