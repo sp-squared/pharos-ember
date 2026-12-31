@@ -35,6 +35,7 @@ pharos-ember/
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
     ├── kiwix_library.py      writes library.xml (for Kiwix apps that still read it)
+    ├── manifest.py           node-manifest.json: what this node shares, for other nodes
     └── tests/                unit tests (pytest)
 ```
 
@@ -157,6 +158,26 @@ docker exec alexandria-controller python app.py status
 docker exec alexandria-controller python app.py list
 docker exec alexandria-controller python app.py events 30
 ```
+
+## Node manifest (sharing with other nodes, stage 1)
+
+Each cycle the controller also writes `node-manifest.json` in its state
+volume: a short list of what this node shares, so that Pharos Ember nodes
+can later compare what they hold and fill each other's gaps. For now it is
+only written here; nothing is published or sent anywhere yet.
+
+```bash
+docker exec alexandria-controller python app.py manifest
+```
+
+It lists only finished torrents in the `archive-seed` category: each one's
+infohashes (v1, and v2 when the torrent has one), size, the kind of source
+(`kiwix`, `ia`, `kit` or `torrent`), whether this node pins it, and the IPFS
+CID of seed kits; and for each seed kit its magnet link, folder CID and the
+SHA-256 of its `MANIFEST.sha256`. It leaves out the names of works and
+folders, local paths, the quota and free space, `feeds.txt`, IP addresses and
+VPN settings, and anything still downloading. The file is only rewritten
+when what it lists changes.
 
 ## Search
 

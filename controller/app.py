@@ -34,6 +34,11 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py list [STATUS]   every torrent it knows, or those with STATUS
     python app.py events [N]      the last N things it did (default 30)
     python app.py allow HASH      let it add a torrent again that you removed by hand
+    python app.py manifest        the node manifest: what this node seeds, for other nodes
+
+Each cycle it also writes node-manifest.json in the state folder: the finished
+torrents and seed kits this node shares, for other Pharos Ember nodes (see
+manifest.py).
 """
 from __future__ import annotations
 
@@ -49,6 +54,7 @@ import requests
 
 import bandwidth
 import kiwix_library
+import manifest
 import sources
 from qbit import Qbit, QbitError
 from statedb import IN_CLIENT, StateDB
@@ -115,6 +121,10 @@ class Config:
     @property
     def db_file(self):
         return os.path.join(self.state_dir, "alexandria.db")
+
+    @property
+    def manifest_file(self):
+        return os.path.join(self.state_dir, manifest.FILE_NAME)
 
 
 def alloc_size(t: dict) -> int:
@@ -229,6 +239,7 @@ class Allocator:
 
         if summary["added"]:
             books = kiwix_library.refresh(c.library_file, c.complete_dir)
+        self.write_manifest()
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books, **summary})
         log.info("cycle done: %d added, %d pruned, %d over quota, %d restarted; "
                  "%s of %s allocated; %d book(s) in the reader",
@@ -236,6 +247,22 @@ class Allocator:
                  len(summary["restarted"]), _fmt_size(used) if used else "0", _fmt_size(c.max_storage),
                  books)
         return summary
+
+    def write_manifest(self) -> dict | None:
+        """Write node-manifest.json: what this node shares, for other nodes.
+        A problem here is logged and never stops the cycle."""
+        c = self.cfg
+        try:
+            ours = self.qb.torrents(category=c.category)
+            rows = {r["infohash"]: r for r in self.db.all()}
+            m = manifest.build(ours, rows, manifest.read_kits(c.complete_dir), c.keep_tag, self.now())
+            if manifest.write(c.manifest_file, m):
+                log.info("node manifest: %d finished item(s), %d seed kit(s)",
+                         len(m["items"]), len(m["kits"]))
+            return m
+        except Exception as exc:
+            log.warning("could not write the node manifest: %s", exc)
+            return None
 
     def sync(self, ours: list[dict], present: set[str]) -> None:
         """Bring the database in line with what qBittorrent actually holds."""
@@ -568,6 +595,13 @@ def cli(cfg: Config, args: list[str]) -> int:
         for e in reversed(db.events(n)):
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"]))
             print(f"{when}  {e['event']:11} {e['name'] or e['infohash'] or ''}  {e['detail'] or ''}")
+    elif cmd == "manifest":
+        try:
+            with open(cfg.manifest_file, encoding="utf-8") as fh:
+                print(fh.read(), end="")
+        except FileNotFoundError:
+            print("no node manifest yet: it is written at the end of each cycle")
+            return 1
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")
