@@ -4,14 +4,12 @@
 
 # Pharos Ember (Ⲫⲁⲣⲟⲥ Ⲉⲙⲃⲉⲣ)
 
-A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN and serves them offline through Kiwix.
+A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN and
+serves them offline through Kiwix.
 
 <p align="center">
   <img src="./assets/library-server.png" alt="Pharos Ember Digital Lighthouse Server" width="750" />
 </p>
-
-A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN
-and serves them offline through Kiwix.
 
 Pharos Ember is a New Alexandria node: it helps keep open knowledge
 collections alive. It seeds part of them over BitTorrent within a storage
