@@ -226,7 +226,7 @@ Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
 | 8081 | Kiwix reader (your books) | `READER_BIND` |
 | 8082 | IPFS gateway (Kubo) | `IPFS_GATEWAY_BIND` |
 | 5001 | Kubo API and WebUI, always local only | none |
-| 9090 | Torznab indexer for Prowlarr | `TORZNAB_BIND` |
+| 9090 | Search page, and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
 | `TORRENT_PORT` (6881) | BitTorrent, only without the VPN; behind Gluetun peers come in on the VPN's forwarded port | `TORRENT_PORT` |
 
 Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
