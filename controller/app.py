@@ -9,7 +9,8 @@ Every CHECK_INTERVAL_SECONDS it:
      many seeders its swarm has (tracker scrape),
   4. adds the rarest torrents to qBittorrent, in its own category, until
      MAX_STORAGE_GB is allocated (counted from qBittorrent's total_size, so a
-     half-downloaded torrent counts at its full size),
+     half-downloaded torrent counts at its full size); "rarest" means held by
+     the fewest other nodes in peers.txt first, then fewest swarm seeders,
   5. if that ever goes over the quota (a magnet turned out big, or you lowered
      MAX_STORAGE_GB), follows OVER_QUOTA_ACTION.
 
@@ -117,6 +118,8 @@ class Config:
     peer_timeout: float = env("PEER_TIMEOUT_SECONDS", 60, float)
     peer_max_bytes: int = int(env("PEER_MAX_MB", 4, float) * 1024 * 1024)
     peer_stale: float = env("PEER_STALE_DAYS", 7, float) * 86400
+    # works that this many other nodes already hold go to the back (0 = ignore peers)
+    target_copies: int = env("FEDERATION_TARGET_COPIES", 3, int)
 
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
@@ -363,6 +366,7 @@ class Allocator:
     def ranked_candidates(self, present: set[str]) -> list[dict]:
         c, now = self.cfg, self.now()
         lookups, out, seen = 0, [], set()
+        copies = self.peer_copies()
         for line in sources.read_feed_lines(c.feeds_file):
             try:
                 expanded = sources.expand(line, self.http, ia_rows=c.ia_rows)
@@ -388,10 +392,27 @@ class Allocator:
                 if ih in present or self.db.blocked(ih, c.cooldown):
                     continue
                 out.append({**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
-                            "seeders": self.seeders(ih, meta["trackers"])})
-        # pinned first, then fewest seeders; unknown seeder counts go last
-        out.sort(key=lambda m: (not m["keep"], m["seeders"] is None, m["seeders"] or 0))
+                            "seeders": self.seeders(ih, meta["trackers"]),
+                            "copies": copies.get(ih, 0)})
+        # pinned first; then fewest copies on the other nodes in peers.txt (up to
+        # FEDERATION_TARGET_COPIES: past that, all count as covered); then fewest
+        # swarm seeders, unknown seeder counts last
+        cap = max(c.target_copies, 0)
+        out.sort(key=lambda m: (not m["keep"], min(m["copies"], cap), m["seeders"] is None,
+                                m["seeders"] or 0))
         return out
+
+    def peer_copies(self) -> dict[str, int]:
+        """How many other nodes (from peers.txt, read within PEER_STALE_DAYS)
+        hold each torrent. Only changes the order of this node's own feeds:
+        nothing a peer lists is added here."""
+        if self.cfg.target_copies <= 0:
+            return {}
+        try:
+            return self.db.peer_copies(self.now() - self.cfg.peer_stale)
+        except Exception as exc:
+            log.warning("could not count copies on other nodes: %s", exc)
+            return {}
 
     def lookup(self, url: str) -> dict | None:
         try:
@@ -455,9 +476,10 @@ class Allocator:
                         torrent_bytes=data, filename=f"{cand['infohash']}.torrent")
         self.db.set_status(cand["infohash"], "added", f"from {cand['source'] or cand['url']}",
                            added_at=self.now(), removed_at=None, removed_reason=None)
-        log.info("added %s (%s, %s seeders)", cand["name"],
+        log.info("added %s (%s, %s seeders%s)", cand["name"],
                  _fmt_size(cand["size"]) if cand["size"] else "size unknown",
-                 "?" if cand["seeders"] is None else cand["seeders"])
+                 "?" if cand["seeders"] is None else cand["seeders"],
+                 f", on {cand['copies']} other node(s)" if cand.get("copies") else "")
 
     def _pinned(self, t: dict) -> bool:
         if self.cfg.keep_tag in _tags(t):

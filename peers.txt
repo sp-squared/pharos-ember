@@ -14,5 +14,6 @@
 #   for nodes you trust. (Read and stored for now; imports come in a later
 #   version.)
 #
-# For now the controller only reads and records these lists
-# (`python app.py peers`); nothing a peer lists is downloaded.
+# These lists only change the order in which this node adds works from its own
+# feeds.txt (fewest copies on these nodes first; `python app.py peers` shows
+# them). Nothing a peer lists is downloaded unless your own feeds list it.
