@@ -1,14 +1,7 @@
 {
   "TCP": {
-    "443": { "HTTPS": true },
-    "8443": { "HTTPS": true }
-  },
-  "Web": {
-    "${TS_CERT_DOMAIN}:443": {
-      "Handlers": { "/": { "Proxy": "http://gluetun:8080" } }
-    },
-    "${TS_CERT_DOMAIN}:8443": {
-      "Handlers": { "/": { "Proxy": "http://kiwix-reader:8080" } }
-    }
+    "9090": { "TCPForward": "torznab:9090" },
+    "8081": { "TCPForward": "kiwix-reader:8080" },
+    "8082": { "TCPForward": "gluetun:8082" }
   }
 }

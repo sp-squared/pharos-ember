@@ -1,25 +1,36 @@
-# Optional: reach the node from your own devices over Tailscale, without
-# opening any port on your router and without touching the VPN.
+# Optional: open the search page and the reader on your own devices over
+# Tailscale, without opening any port on your router or to your LAN, and
+# without touching the VPN.
 #
-#   docker compose -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
-#                  -f gluetun/tailscale/docker-compose.tailscale.yml up -d
+# Add it to COMPOSE_FILE in .env so a plain `docker compose up -d` loads it:
+#   COMPOSE_FILE=docker-compose.yml:gluetun/docker-compose.gluetun.yml:gluetun/tailscale/docker-compose.tailscale.yml
 #
-# Then, from any device signed in to your tailnet:
-#   https://alexandria.<your-tailnet>.ts.net        qBittorrent WebUI
-#   https://alexandria.<your-tailnet>.ts.net:8443   Kiwix reader
+# Then, from any device signed in to your tailnet (same ports as on this PC,
+# so the search page's links to the reader and IPFS work as they are):
+#   http://pharos-ember:9090   search page
+#   http://pharos-ember:8081   Kiwix reader
+#   http://pharos-ember:8082   IPFS gateway (read-only; the search page links to it)
+# If MagicDNS is off, use the node's 100.x address from the Tailscale app.
+#
+# Not served: the qBittorrent WebUI (8080), Kubo's API (5001) and BitTorrent.
+# Traffic is plain HTTP inside Tailscale's encrypted tunnel, so no HTTPS
+# certificate is needed and the node's name stays out of public certificate
+# logs. Use serve only, never funnel, so it stays on your tailnet.
 #
 # This container is NOT on Gluetun's network. It sits on the normal Compose
-# network and proxies to the WebUI through the gluetun service, so
-# Tailscale and Gluetun never fight over routes or firewall rules.
-# Userspace mode needs no NET_ADMIN and no /dev/net/tun.
+# network and forwards to the services by name, so Tailscale and Gluetun
+# never fight over routes or firewall rules. Userspace mode needs no
+# NET_ADMIN and no /dev/net/tun. It is its own node, separate from any
+# Tailscale exit node you run elsewhere.
 
 services:
   tailscale:
-    image: tailscale/tailscale:stable
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
     container_name: alexandria-tailscale
-    hostname: alexandria
+    hostname: ${TS_HOSTNAME:-pharos-ember}
     environment:
       - TS_AUTHKEY=${TS_AUTHKEY:?set TS_AUTHKEY in .env}
+      - TS_HOSTNAME=${TS_HOSTNAME:-pharos-ember}
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_USERSPACE=true
       - TS_SERVE_CONFIG=/config/serve.json
@@ -29,4 +40,8 @@ services:
     depends_on:
       gluetun:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     restart: unless-stopped

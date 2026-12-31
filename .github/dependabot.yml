@@ -1,0 +1,32 @@
+# Weekly check for new container image versions. Dependabot opens one pull
+# request per image, with the new tag and digest; nothing changes until a
+# person merges it. See "Image versions and updates" in README.md.
+version: 2
+updates:
+  # Images in the compose files
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/gluetun"
+      - "/gluetun/tailscale"
+      - "/qbittorrent"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "18:00"
+      timezone: "America/Los_Angeles"
+    commit-message:
+      prefix: "images"
+
+  # Python base image of the controller and torznab
+  - package-ecosystem: "docker"
+    directories:
+      - "/controller"
+      - "/torznab"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "18:00"
+      timezone: "America/Los_Angeles"
+    commit-message:
+      prefix: "images"

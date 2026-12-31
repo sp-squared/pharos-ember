@@ -36,6 +36,7 @@ pharos-ember/
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
     ├── kiwix_library.py      writes library.xml (for Kiwix apps that still read it)
+    ├── manifest.py           node-manifest.json: what this node shares, for other nodes
     └── tests/                unit tests (pytest)
 ```
 
@@ -117,7 +118,8 @@ also use your VPN account elsewhere (on your router, say), make a separate
 WireGuard key for this node so the two don't knock each other off. `.env` sets `COMPOSE_FILE`, so every `docker compose` command
 also loads `gluetun/docker-compose.gluetun.yml`. `gluetun/NOTES.md` explains
 port forwarding, `gluetun/verify-vpn.sh` checks that traffic really leaves
-through the VPN, and `gluetun/tailscale/` adds optional remote access.
+through the VPN, and `gluetun/tailscale/` opens the search page and reader on
+your own devices over Tailscale (see gluetun/NOTES.md).
 
 ### 2. Start qBittorrent first and set it up
 
@@ -162,6 +164,26 @@ docker exec alexandria-controller python app.py status
 docker exec alexandria-controller python app.py list
 docker exec alexandria-controller python app.py events 30
 ```
+
+## Node manifest (sharing with other nodes, stage 1)
+
+Each cycle the controller also writes `node-manifest.json` in its state
+volume: a short list of what this node shares, so that Pharos Ember nodes
+can later compare what they hold and fill each other's gaps. For now it is
+only written here; nothing is published or sent anywhere yet.
+
+```bash
+docker exec alexandria-controller python app.py manifest
+```
+
+It lists only finished torrents in the `archive-seed` category: each one's
+infohashes (v1, and v2 when the torrent has one), size, the kind of source
+(`kiwix`, `ia`, `kit` or `torrent`), whether this node pins it, and the IPFS
+CID of seed kits; and for each seed kit its magnet link, folder CID and the
+SHA-256 of its `MANIFEST.sha256`. It leaves out the names of works and
+folders, local paths, the quota and free space, `feeds.txt`, IP addresses and
+VPN settings, and anything still downloading. The file is only rewritten
+when what it lists changes.
 
 ## Search
 
@@ -239,6 +261,80 @@ Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
 Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
 Gluetun's shared network, so the gateway here is on **8082**. Opening
 http://localhost:8080/ipfs/... reaches qBittorrent, not IPFS.
+
+## Image versions and updates
+
+Every image is pinned to an exact version and its digest, so `docker compose
+pull` and a rebuild get the same bits every time. Nothing changes until you
+change a line here.
+
+| Service | Image | Pinned to | File |
+|---|---|---|---|
+| gluetun | `qmcgaw/gluetun` | v3.41.4 | `docker-compose.yml` |
+| qbittorrent | `lscr.io/linuxserver/qbittorrent` | 5.3.2_v2.1.3-ls497 | `docker-compose.yml`, `qbittorrent/compose.qbittorrent.yml` |
+| kiwix-reader | `ghcr.io/kiwix/kiwix-serve` | 4.0.0 | `docker-compose.yml` |
+| ipfs | `ipfs/kubo` | v0.43.2 | `docker-compose.yml` |
+| port-sync | `curlimages/curl` | 8.24.0 | `gluetun/docker-compose.gluetun.yml` |
+| tailscale (optional) | `tailscale/tailscale` | v1.104.7 (stable) | `gluetun/tailscale/docker-compose.tailscale.yml` |
+| archive-controller, torznab | `python` (base image) | 3.12.16-slim-trixie | `controller/Dockerfile`, `torznab/Dockerfile` |
+
+Python packages are pinned too, in each `requirements.txt`.
+
+A pinned line reads `image: name:tag@sha256:digest`. Docker uses the digest;
+the tag is there so a person can read it. If the two ever disagree, the
+digest wins.
+
+### Weekly update check
+
+Every Friday evening (Pacific time), GitHub's Dependabot looks for new
+versions of these images and opens one pull request per image, with the new
+tag and digest (settings in `.github/dependabot.yml`). Nothing changes on a
+node until you merge a pull request and pull it, as below. Before merging,
+read the release notes linked in the pull request; for qBittorrent, check
+that the new tag still follows the `version_libtorrent-lsNN` pattern.
+
+After merging, on the node:
+
+```powershell
+git pull
+docker compose pull
+docker compose up -d
+```
+
+(Use `docker compose build --pull` first when the Python base changed.)
+
+### Updating one image
+
+1. Read the project's release notes for the new version, and pick a version
+   tag, not a moving one like `latest`, `release` or `stable`.
+2. Look up its digest:
+
+   ```powershell
+   docker buildx imagetools inspect qmcgaw/gluetun:v3.41.5 --format "{{json .Manifest.Digest}}"
+   ```
+
+3. Change the tag and the digest on that image's line (for qBittorrent, in
+   both files listed above), on a branch of its own.
+4. Pull and restart only that service, then check it:
+
+   ```powershell
+   docker compose pull gluetun
+   docker compose up -d gluetun
+   docker compose ps
+   ```
+
+   For the Python base, run `docker compose build --pull archive-controller torznab`
+   and then `docker compose up -d archive-controller torznab`.
+5. If something breaks, put the old line back and run the same two commands.
+   The old image is usually still on disk, so this needs no download.
+
+To see which images and digests are on this machine, and compare them with
+the pins:
+
+```powershell
+docker compose images
+docker image ls --digests
+```
 
 ## Troubleshooting
 
@@ -361,7 +457,7 @@ python -m pytest seed-kits/tests -q
 - `kiwix/reader.sh` with kiwix-serve 3.5 served a book (with a space in its
   file name), picked up a second one within its check interval, and waits
   quietly while there are no books; its syntax also passes BusyBox `sh`.
-- Kubo 0.43.2 (`ipfs/kubo:release`) in a network shared with qBittorrent
+- Kubo 0.43.2 (`ipfs/kubo:release`, now pinned as `v0.43.2`) in a network shared with qBittorrent
   5.3.2, as under Gluetun (a stand-in owned the network, since there was no
   VPN account): both started, `seedkit.py all` built, seeded and pinned a test
   kit by filestore, the CIDs it computed matched Kubo's for every file and

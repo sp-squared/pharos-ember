@@ -90,22 +90,40 @@ Don't put Tailscale inside Gluetun's network. Both want to control routes and
 firewall rules in the same network, and they get in each other's way. Two ways
 that work:
 
-**A. Tailscale on the host (simplest).** Install Tailscale on the machine,
-keep `WEBUI_BIND=127.0.0.1`, then:
+**A. Tailscale container beside Gluetun (no install on the host).** Make an
+auth key in the Tailscale admin console (Settings > Keys, Reusable and
+Ephemeral off), put it in `.env` as `TS_AUTHKEY`, and add the file to
+`COMPOSE_FILE` in `.env`:
 ```
-sudo tailscale serve --bg --https=443 http://127.0.0.1:8080
+COMPOSE_FILE=docker-compose.yml:gluetun/docker-compose.gluetun.yml:gluetun/tailscale/docker-compose.tailscale.yml
 ```
+Then `docker compose up -d`. It joins your tailnet as its own node,
+`pharos-ember` (set `TS_HOSTNAME` to change it), in userspace mode on the
+normal Compose network, and forwards three ports, the same as on the host:
 
-**B. Tailscale container beside Gluetun.** Add `TS_AUTHKEY` to `.env` and run:
+| Tailnet address | Goes to |
+|---|---|
+| `http://pharos-ember:9090` | search page (and the Torznab API, which still needs its key) |
+| `http://pharos-ember:8081` | Kiwix reader |
+| `http://pharos-ember:8082` | IPFS gateway, read-only (the search page links to it) |
+
+The qBittorrent WebUI, Kubo's API and BitTorrent are not forwarded. Every
+device in your tailnet can reach these ports unless your tailnet policy
+says otherwise; nothing outside your tailnet can. It's plain HTTP inside
+Tailscale's WireGuard tunnel, so it needs no HTTPS certificate. Once the
+node has joined, the key isn't used again: it signs in from
+`${DATA_DIR}/tailscale`, so you can delete the key from `.env`.
+
+To also reach the WebUI, add `"8080": { "TCPForward": "gluetun:8080" }` to
+`gluetun/tailscale/serve.json`.
+
+**B. Tailscale on the host.** Install Tailscale on the machine, keep the
+`*_BIND` settings on `127.0.0.1`, then:
 ```
-docker compose -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
-               -f gluetun/tailscale/docker-compose.tailscale.yml up -d
+tailscale serve --bg --tcp=9090 tcp://127.0.0.1:9090
+tailscale serve --bg --tcp=8081 tcp://127.0.0.1:8081
+tailscale serve --bg --tcp=8082 tcp://127.0.0.1:8082
 ```
-It runs in userspace mode on the normal Compose network and proxies
-`https://alexandria.<tailnet>.ts.net` to the WebUI and port 8443 to the Kiwix
-reader. Turn on MagicDNS and HTTPS certificates in the Tailscale admin console
-first. If the qBittorrent login says "Unauthorized" through Tailscale, untick
-the WebUI's "Enable Cross-Site Request Forgery (CSRF) protection" option.
 
 Either way, use `serve`, not `funnel`, so it stays on your tailnet.
 
@@ -150,4 +168,4 @@ Needs a real VPN account to check:
 - the tunnel coming up with your key
 - the forwarded port reaching qBittorrent
 - the leak and kill-switch checks
-- Tailscale serve reaching the WebUI
+- Tailscale serve reaching the search page and the reader

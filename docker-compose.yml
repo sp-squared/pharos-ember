@@ -18,7 +18,7 @@
 
 services:
   gluetun:
-    image: qmcgaw/gluetun:v3
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
     container_name: alexandria-vpn
     cap_add:
       - NET_ADMIN
@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
 
   qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent:latest
+    image: lscr.io/linuxserver/qbittorrent:5.3.2_v2.1.3-ls497@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
     container_name: alexandria-p2p
     network_mode: "service:gluetun"                  # no VPN, no traffic (kill switch)
     depends_on:
@@ -126,7 +126,7 @@ services:
     restart: unless-stopped
 
   kiwix-reader:
-    image: ghcr.io/kiwix/kiwix-serve:latest
+    image: ghcr.io/kiwix/kiwix-serve:4.0.0@sha256:7fb50a2b81e5806c63393c51d5777c71f18611b099ce90695e5cb973447a4ee3
     container_name: alexandria-reader
     depends_on:
       archive-controller:
@@ -155,7 +155,7 @@ services:
     # content address (CID) that any IPFS node or gateway can serve, with no
     # torrent client. Torrents stay the way nodes copy whole kits. See
     # ipfs/README.md.
-    image: ipfs/kubo:release
+    image: ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
     container_name: alexandria-ipfs
     network_mode: "service:gluetun"                  # peers see the VPN's address; no VPN, no traffic
     depends_on:
