@@ -9,6 +9,7 @@ updates:
       - "/"
       - "/gluetun"
       - "/gluetun/tailscale"
+      - "/exit-node"
       - "/qbittorrent"
     schedule:
       interval: "weekly"
