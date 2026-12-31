@@ -258,9 +258,35 @@ many other nodes hold each work it adds.
 This only changes the order. A peer's list never makes this node add
 something its own feeds don't list, and it never makes it remove anything:
 `PRUNE_WELL_SEEDED` still looks only at swarm seeders, because a node's list
-is its own claim. `FEDERATION_TARGET_COPIES=0` turns the ordering off. The
-next stage lets nodes you mark `mirror` add works this node doesn't list,
-with caps.
+is its own claim. `FEDERATION_TARGET_COPIES=0` turns the ordering off.
+
+### Mirror peers: adding what trusted nodes hold
+
+A node marked `mirror` in `peers.txt` can also make this node add works that
+its own feeds don't list. Only mark nodes you trust: this node then seeds
+what they list, so their lists should hold only openly licensed and
+public-domain works, like your own feeds. The controller adds them by magnet,
+after the works from your own feeds that no other node holds, and:
+
+- at most `PEER_IMPORT_MAX_GB` in all (default: 10% of `MAX_STORAGE_GB`; 0
+  turns mirror imports off) and `PEER_IMPORT_MAX_PER_CYCLE` (5) per cycle;
+- never removes anything to make room for them, and never adds one you
+  removed by hand;
+- never from `coverage` nodes, or from nodes not read within `PEER_STALE_DAYS`.
+
+Each one is recorded with `peer:<name>` as its source (`python app.py list`)
+and counts against `MAX_STORAGE_GB` like any other torrent. Its size comes from
+the peer's list until qBittorrent has the real one; if a peer understated it,
+`OVER_QUOTA_ACTION` handles it as for any magnet.
+
+**Seed kits from mirror peers** are checked once they finish: the kit's
+`MANIFEST.sha256` must hash to the SHA-256 the peer published, and every file
+it lists must match. A kit that fails is stopped and held (`kit check failed`
+in `python app.py list`) and is not restarted on its own. A kit that passes is
+seeded like any other torrent. The controller doesn't pin it in IPFS; when the
+kit's definition is in `seed-kits/` (as `alexandria-seed-v1` is),
+`seedkit.py ipfs --kit seed-kits/<kit>.json --env-file .env` pins it by
+reference, without a second copy.
 
 Peers find each other only through `peers.txt`: there is no public directory
 and no automatic discovery, so only nodes you list are read.

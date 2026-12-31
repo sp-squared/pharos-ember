@@ -49,6 +49,7 @@ and reads the manifests of the nodes listed in peers.txt (see peers.py).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -120,6 +121,15 @@ class Config:
     peer_stale: float = env("PEER_STALE_DAYS", 7, float) * 86400
     # works that this many other nodes already hold go to the back (0 = ignore peers)
     target_copies: int = env("FEDERATION_TARGET_COPIES", 3, int)
+    # imports from `mirror` peers: total size cap (-1 = 10% of MAX_STORAGE_GB) and per cycle
+    peer_import_gb: float = env("PEER_IMPORT_MAX_GB", -1, float)
+    peer_import_per_cycle: int = env("PEER_IMPORT_MAX_PER_CYCLE", 5, int)
+
+    @property
+    def peer_import_cap(self) -> int:
+        if self.peer_import_gb < 0:
+            return self.max_storage // 10
+        return int(self.peer_import_gb * GB)
 
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
@@ -229,16 +239,22 @@ class Allocator:
         if summary["over_quota"] and c.over_quota == "remove":
             ours = self.qb.torrents(category=c.category)
         summary["restarted"] = self.restart_held(ours)
+        summary["kits_failed"] = self.check_peer_kits(ours)
 
         used = sum(alloc_size(t) for t in ours)
         pending = any(alloc_size(t) == 0 for t in ours)     # magnet still fetching metadata
         available = self.available(used, ours)
         present = {t["hash"].lower() for t in everything}
+        import_used, imports = self.db.imported_bytes(), 0
 
         for cand in self.ranked_candidates(present):
             if len(summary["added"]) >= c.max_adds:
                 break
             size = cand["size"]
+            if cand.get("import"):          # from a `mirror` peer: capped, never makes room
+                if (imports >= c.peer_import_per_cycle or not size
+                        or import_used + size > c.peer_import_cap or size > available):
+                    continue
             if size is None:                 # magnet with unknown size: one at a time
                 if pending or available <= 0:
                     continue
@@ -260,6 +276,9 @@ class Allocator:
                 self.db.event(cand["infohash"], "add-failed", str(exc)[:300])
                 continue
             summary["added"].append(cand["name"])
+            if cand.get("import"):
+                imports += 1
+                import_used += size
             available -= size or 0
             used += size or 0
 
@@ -367,6 +386,7 @@ class Allocator:
         c, now = self.cfg, self.now()
         lookups, out, seen = 0, [], set()
         copies = self.peer_copies()
+        listed: set[str] = set()
         for line in sources.read_feed_lines(c.feeds_file):
             try:
                 expanded = sources.expand(line, self.http, ia_rows=c.ia_rows)
@@ -387,6 +407,7 @@ class Allocator:
                     if meta is None:
                         continue
                 ih = meta["infohash"]
+                listed.add(ih)
                 self.db.upsert(ih, name=meta["name"], url=cand.url, source=cand.source,
                                size=meta["size"], keep=int(cand.keep))
                 if ih in present or self.db.blocked(ih, c.cooldown):
@@ -394,6 +415,7 @@ class Allocator:
                 out.append({**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
                             "seeders": self.seeders(ih, meta["trackers"]),
                             "copies": copies.get(ih, 0)})
+        out += self.mirror_candidates(present, listed, copies)
         # pinned first; then fewest copies on the other nodes in peers.txt (up to
         # FEDERATION_TARGET_COPIES: past that, all count as covered); then fewest
         # swarm seeders, unknown seeder counts last
@@ -401,6 +423,70 @@ class Allocator:
         out.sort(key=lambda m: (not m["keep"], min(m["copies"], cap), m["seeders"] is None,
                                 m["seeders"] or 0))
         return out
+
+    def mirror_candidates(self, present: set[str], listed: set[str],
+                          copies: dict[str, int]) -> list[dict]:
+        """Works that `mirror` peers hold and this node's feeds don't list.
+        Added by magnet, within PEER_IMPORT_MAX_GB and PEER_IMPORT_MAX_PER_CYCLE
+        (see run_once); `coverage` peers never add anything."""
+        c = self.cfg
+        if c.peer_import_cap <= 0:
+            return []
+        out, seen = [], set()
+        try:
+            rows = self.db.mirror_items(self.now() - c.peer_stale)
+        except Exception as exc:
+            log.warning("could not read mirror peers' lists: %s", exc)
+            return []
+        for r in rows:
+            ih = r["ih"]
+            if ih in seen or ih in present or ih in listed or not r["size"]:
+                continue
+            seen.add(ih)
+            if self.db.blocked(ih, c.cooldown):
+                continue
+            kit = r.get("kit")
+            out.append({"infohash": ih, "name": kit or f"from {r['peer']}: {ih[:12]}",
+                        "size": r["size"], "trackers": [],
+                        "url": manifest.magnet(ih, r["ih2"], kit or ih),
+                        "keep": False, "source": f"peer:{r['peer']}", "seeders": None,
+                        "copies": max(copies.get(ih, 0), 1), "import": True})
+        return out
+
+    def check_peer_kits(self, ours: list[dict]) -> list[str]:
+        """Check each finished seed kit that came from a peer against the
+        SHA-256 the peer published: its MANIFEST.sha256, and every file the
+        manifest lists. A kit that fails is stopped and held."""
+        failed = []
+        for t in ours:
+            if t.get("progress", 0) < 1:
+                continue
+            row = self.db.get(t["hash"]) or {}
+            if not (row.get("source") or "").startswith("peer:") or row.get("hold"):
+                continue
+            kit = self.db.peer_kit(t["hash"].lower())
+            if kit is None or self.db.get_kv(f"kit_checked:{t['hash'].lower()}"):
+                continue
+            why = verify_kit(os.path.join(self.cfg.complete_dir, t.get("name") or ""),
+                             kit.get("manifest_sha256"))
+            if why is None:
+                self.db.set_kv(f"kit_checked:{t['hash'].lower()}", {"at": self.now(), "ok": True})
+                self.db.event(t["hash"].lower(), "kit-verified", f"{kit['kit']} matches its manifest")
+                log.info("seed kit %s from %s: every file matches its manifest", kit["kit"],
+                         row["source"][5:])
+                continue
+            self.db.set_kv(f"kit_checked:{t['hash'].lower()}",
+                           {"at": self.now(), "ok": False, "why": why})
+            try:
+                self.qb.stop([t["hash"]])
+            except (QbitError, requests.RequestException) as exc:
+                log.warning("could not stop %s: %s", t.get("name"), exc)
+            self.db.set_status(t["hash"], "stopped", f"kit check failed: {why}",
+                               hold="kit check failed")
+            log.warning("seed kit %s from %s failed its check (%s); stopped it", kit["kit"],
+                        row["source"][5:], why)
+            failed.append(kit["kit"])
+        return failed
 
     def peer_copies(self) -> dict[str, int]:
         """How many other nodes (from peers.txt, read within PEER_STALE_DAYS)
@@ -474,8 +560,12 @@ class Allocator:
                 data = resp.content
             self.qb.add(category=self.cfg.category, tags=tags, save_path=self.cfg.complete_dir,
                         torrent_bytes=data, filename=f"{cand['infohash']}.torrent")
+        extra = {}
+        if cand.get("import"):            # not in feeds.txt, so not recorded yet
+            extra = {"name": cand["name"], "url": cand["url"], "source": cand["source"],
+                     "size": cand["size"], "keep": 0}
         self.db.set_status(cand["infohash"], "added", f"from {cand['source'] or cand['url']}",
-                           added_at=self.now(), removed_at=None, removed_reason=None)
+                           added_at=self.now(), removed_at=None, removed_reason=None, **extra)
         log.info("added %s (%s, %s seeders%s)", cand["name"],
                  _fmt_size(cand["size"]) if cand["size"] else "size unknown",
                  "?" if cand["seeders"] is None else cand["seeders"],
@@ -564,7 +654,7 @@ class Allocator:
 
     def restart_held(self, ours: list[dict]) -> list[str]:
         """Start torrents this allocator stopped for quota once they fit again."""
-        held = [t for t in ours if (self.db.get(t["hash"]) or {}).get("hold")]
+        held = [t for t in ours if (self.db.get(t["hash"]) or {}).get("hold") == "over quota"]
         if not held:
             return []
         room = self.cfg.max_storage - sum(alloc_size(t) for t in ours if t not in held)
@@ -588,6 +678,39 @@ class Allocator:
                                removed_at=self.now(), removed_reason=reason)
             log.info("removed %s (%s seeders in swarm): %s", t["name"], t.get("num_complete"),
                      detail or reason)
+
+
+def verify_kit(folder: str, manifest_sha256: str | None) -> str | None:
+    """None if the kit folder matches: MANIFEST.sha256 hashes to what the
+    peer published, and every file it lists has that SHA-256. Otherwise the
+    reason."""
+    path = os.path.join(folder, "MANIFEST.sha256")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return "no MANIFEST.sha256"
+    if manifest_sha256 and hashlib.sha256(data).hexdigest() != manifest_sha256:
+        return "MANIFEST.sha256 differs from the one the peer published"
+    lines = [ln for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if not lines:
+        return "MANIFEST.sha256 is empty"
+    for ln in lines:
+        want, _, name = ln.partition("  ")
+        name = name.strip().lstrip("*")
+        if (len(want) != 64 or not name or "/" in name or "\\" in name
+                or name in (".", "..")):
+            return f"bad manifest line {ln[:60]!r}"
+        h = hashlib.sha256()
+        try:
+            with open(os.path.join(folder, name), "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return f"{name} is missing"
+        if h.hexdigest() != want.lower():
+            return f"{name} doesn't match"
+    return None
 
 
 def fewest_covering(torrents: list[dict], needed: int) -> list[dict]:

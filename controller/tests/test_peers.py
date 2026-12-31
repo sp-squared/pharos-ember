@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -245,3 +246,104 @@ def test_pinned_still_first_and_peers_never_add(tmp_path):
     held_by(alloc, A1, [hash_of(alloc, "pinned"), "e" * 40], alloc.now())  # e*40: not in feeds
     assert alloc.run_once()["added"] == ["pinned", "free"]
     assert all(t["hash"] != "e" * 40 for t in qb.items.values())
+
+
+# ------------------------------------------------------------ mirror peers
+def mirror(alloc, address, items, trust="mirror", kits=None, read_at=None):
+    # list it in peers.txt too, or the next cycle forgets it; Kubo isn't running
+    # in these tests, so the stored list is kept as the last good one
+    peers_file = os.path.join(os.path.dirname(alloc.cfg.feeds_file), "peers.txt")
+    with open(peers_file, "a") as fh:
+        fh.write(f"p-{address[-2:]} {address} {trust}\n")
+    alloc.cfg.peers_file, alloc.cfg.ipfs_api = peers_file, "http://127.0.0.1:9"
+    alloc.peer_reader.kubo = Kubo("http://127.0.0.1:9", timeout=2)
+    alloc.db.upsert_peer(address, name=f"p-{address[-2:]}", trust=trust,
+                         last_ok_at=alloc.now() if read_at is None else read_at,
+                         kits=json.dumps(kits or []))
+    alloc.db.replace_peer_items(address, [
+        {"ih": h, "ih2": None, "size": size, "kind": kind, "keep": False, "cid": None}
+        for h, size, kind in items])
+
+
+def test_mirror_peer_adds_capped_works_coverage_never(tmp_path):
+    GiB = 1024 ** 3
+    alloc, qb = setup(tmp_path, {"own": 1}, {"own": 3}, max_storage=20 * GiB,
+                      peer_import_gb=3, peer_import_per_cycle=2)
+    mirror(alloc, A1, [("a" * 40, 1 * GiB, "ia"), ("b" * 40, 1 * GiB, "ia"),
+                       ("c" * 40, 1 * GiB, "ia"), ("d" * 40, 5 * GiB, "ia")])
+    mirror(alloc, A2, [("9" * 40, 1 * GiB, "ia")], trust="coverage")
+    added = alloc.run_once()["added"]
+    assert added[0] == "own"                                  # own feeds (0 copies) first
+    imported = [t for t in qb.items.values() if t["hash"] != qb.by_name("own")["hash"]]
+    assert len(imported) == 2                                 # per-cycle cap
+    assert "9" * 40 not in qb.items                           # coverage peers never add
+    rows = [alloc.db.get(t["hash"]) for t in imported]
+    assert all(r["source"] == f"peer:p-{A1[-2:]}" for r in rows)
+    alloc.run_once()
+    # 3 GiB cap: the third 1 GiB fits, the 5 GiB one never does
+    assert {"a" * 40, "b" * 40, "c" * 40} <= set(qb.items) and "d" * 40 not in qb.items
+
+
+def test_mirror_cap_zero_and_stale_mirror_add_nothing(tmp_path):
+    alloc, qb = setup(tmp_path, {"own": 1}, {"own": 3}, max_storage=20 * 1024 ** 3,
+                      peer_import_gb=0)
+    mirror(alloc, A1, [("a" * 40, 1024, "ia")])
+    assert alloc.run_once()["added"] == ["own"]
+    (tmp_path / "2").mkdir()
+    alloc, qb = setup(tmp_path / "2", {"own": 1}, {"own": 3}, max_storage=20 * 1024 ** 3)
+    mirror(alloc, A1, [("a" * 40, 1024, "ia")], read_at=alloc.now() - 8 * 86400)
+    assert alloc.run_once()["added"] == ["own"]
+
+
+def test_removed_import_is_not_added_again(tmp_path):
+    alloc, qb = setup(tmp_path, {"own": 1}, {"own": 3}, max_storage=20 * 1024 ** 3)
+    mirror(alloc, A1, [("a" * 40, 1024, "ia")])
+    alloc.run_once()
+    qb.delete(["a" * 40])                                     # you removed it by hand
+    alloc.run_once()
+    assert "a" * 40 not in qb.items
+
+
+def kit_folder(base, files):
+    import hashlib as h
+    base.mkdir(parents=True)
+    lines = []
+    for name, data in sorted(files.items()):
+        (base / name).write_bytes(data)
+        lines.append(f"{h.sha256(data).hexdigest()}  {name}")
+    (base / "MANIFEST.sha256").write_text("\n".join(lines) + "\n")
+    return h.sha256((base / "MANIFEST.sha256").read_bytes()).hexdigest()
+
+
+def test_verify_kit(tmp_path):
+    import app
+    sha = kit_folder(tmp_path / "kit", {"01-a.epub": b"aaa", "02-b.pdf": b"bbb"})
+    assert app.verify_kit(str(tmp_path / "kit"), sha) is None
+    assert "differs" in app.verify_kit(str(tmp_path / "kit"), "0" * 64)
+    (tmp_path / "kit" / "02-b.pdf").write_bytes(b"evil")
+    assert "02-b.pdf doesn't match" == app.verify_kit(str(tmp_path / "kit"), None)
+    (tmp_path / "kit" / "MANIFEST.sha256").write_text(f"{'0' * 64}  ../../etc/passwd\n")
+    assert "bad manifest line" in app.verify_kit(str(tmp_path / "kit"), None)
+    assert app.verify_kit(str(tmp_path / "none"), None) == "no MANIFEST.sha256"
+
+
+def test_kit_from_mirror_is_checked_and_stopped_if_wrong(tmp_path):
+    alloc, qb = setup(tmp_path, {"own": 1}, {"own": 3}, max_storage=20 * 1024 ** 3)
+    good, bad = "e" * 40, "f" * 40
+    good_sha = kit_folder(tmp_path / "dl" / "complete" / "kit-good", {"a.epub": b"a"})
+    kit_folder(tmp_path / "dl" / "complete" / "kit-bad", {"a.epub": b"a"})
+    kits = [{"kit": "kit-good", "magnet": f"magnet:?xt=urn:btih:{good}", "manifest_sha256": good_sha},
+            {"kit": "kit-bad", "magnet": f"magnet:?xt=urn:btih:{bad}", "manifest_sha256": "1" * 64}]
+    mirror(alloc, A1, [(good, 1024, "kit"), (bad, 1024, "kit")], kits=kits)
+    alloc.run_once()
+    for h, name in ((good, "kit-good"), (bad, "kit-bad")):
+        assert qb.items[h]["name"] == "magnet" and alloc.db.get(h)["source"].startswith("peer:")
+        qb.items[h]["name"] = name                            # metadata arrived
+        qb.items[h]["total_size"] = 1024
+        qb.finish(name, swarm_seeds=1)
+    summary = alloc.run_once()
+    assert summary["kits_failed"] == ["kit-bad"]
+    assert qb.items[bad]["state"].startswith("stopped")
+    assert alloc.db.get(bad)["hold"] == "kit check failed"
+    assert not qb.items[good]["state"].startswith("stopped")
+    assert alloc.run_once()["restarted"] == []                # a failed kit isn't restarted
