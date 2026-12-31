@@ -1,0 +1,18 @@
+# Other Pharos Ember nodes this node reads (README: Node manifest > Peers).
+# One per line: a short name, the node's IPNS address, and how much you trust it.
+# Get a node's address by running, on that node:
+#   docker exec alexandria-controller python app.py node
+#
+#   name          address                       trust
+#   friend-pc     k51qzi5uqu5d...               coverage
+#   library-box   k51qzi5uqu5d...               mirror
+#
+# coverage (the default): their list only changes the order in which this node
+#   adds works from its own feeds.txt. It can never make this node download
+#   anything new.
+# mirror: also lets this node add works that node holds, within limits. Only
+#   for nodes you trust. (Read and stored for now; imports come in a later
+#   version.)
+#
+# For now the controller only reads and records these lists
+# (`python app.py peers`); nothing a peer lists is downloaded.

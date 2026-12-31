@@ -1,5 +1,6 @@
 """Node publishing against a mocked Kubo RPC API served over HTTP (stdlib
 server; no IPFS needed)."""
+import base64
 import hashlib
 import json
 import threading
@@ -56,7 +57,7 @@ class FakeKubo:
                 if path == "add":
                     assert q["pin"] == "true" and q["cid-version"] == "1"
                     data = body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
-                    cid = "bafkrei" + hashlib.sha256(data).hexdigest()[:52]
+                    cid = "bafkrei" + base64.b32encode(hashlib.sha256(data).digest()).decode().lower()[:52]
                     server.blobs[cid] = data
                     server.pins.add(cid)
                     return self._reply(200, {"Name": "node-manifest.json", "Hash": cid, "Size": "1"})
@@ -66,6 +67,21 @@ class FakeKubo:
                     name = server.keys[q["key"]]
                     server.records[name] = q["arg"]
                     return self._reply(200, {"Name": name, "Value": q["arg"]})
+                if path == "name/resolve":
+                    name = q["arg"].removeprefix("/ipns/")
+                    if name not in server.records:
+                        return self._reply(500, {"Message": "routing: not found"})
+                    return self._reply(200, {"Path": server.records[name]})
+                if path == "cat":
+                    cid = q["arg"].removeprefix("/ipfs/")
+                    if cid not in server.blobs:
+                        return self._reply(500, {"Message": "block was not found locally"})
+                    data = server.blobs[cid][: int(q.get("length", 1 << 40))]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    return self.wfile.write(data)
                 if path == "pin/rm":
                     if q["arg"] not in server.pins:
                         return self._reply(500, {"Message": "not pinned or pinned indirectly"})

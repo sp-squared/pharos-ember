@@ -112,6 +112,9 @@ services:
       # node sharing: publish this node's manifest over IPFS (controller/publish.py)
       - FEDERATION_PUBLISH=${FEDERATION_PUBLISH:-false}
       - FEDERATION_REPUBLISH_HOURS=${FEDERATION_REPUBLISH_HOURS:-12}
+      - PEER_TIMEOUT_SECONDS=${PEER_TIMEOUT_SECONDS:-60}
+      - PEER_MAX_MB=${PEER_MAX_MB:-4}
+      - PEER_STALE_DAYS=${PEER_STALE_DAYS:-7}
       - STATE_FILE=/data/state.json
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -122,6 +125,7 @@ services:
       # fails on Docker Desktop's Windows folder mounts ("database or disk is full").
       - controller-data:/data
       - ./feeds.txt:/config/feeds.txt:ro
+      - ./peers.txt:/config/peers.txt:ro
     deploy:
       resources:
         limits:

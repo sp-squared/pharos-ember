@@ -61,6 +61,32 @@ CREATE TABLE IF NOT EXISTS events (
     detail    TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+-- other Pharos Ember nodes from peers.txt, and the last good manifest of each
+CREATE TABLE IF NOT EXISTS peers (
+    address      TEXT PRIMARY KEY,    -- IPNS name (k51...)
+    name         TEXT,
+    trust        TEXT,
+    cid          TEXT,                -- the manifest last read
+    updated      REAL,                -- the manifest's own `updated` time
+    items        INTEGER,
+    bytes        INTEGER,
+    kits         TEXT,                -- JSON list
+    last_ok_at   REAL,
+    last_try_at  REAL,
+    error        TEXT
+);
+CREATE TABLE IF NOT EXISTS peer_items (
+    address  TEXT NOT NULL,
+    key      TEXT NOT NULL,           -- ih, or ih2 for v2-only torrents
+    ih       TEXT,
+    ih2      TEXT,
+    size     INTEGER,
+    kind     TEXT,
+    keep     INTEGER,
+    cid      TEXT,
+    PRIMARY KEY (address, key)
+);
+CREATE INDEX IF NOT EXISTS peer_items_ih ON peer_items(ih);
 """
 
 # statuses of torrents that are (or should be) inside qBittorrent
@@ -172,6 +198,47 @@ class StateDB:
         self.upsert(infohash, status="candidate", removed_at=None, removed_reason=None)
         self.event(infohash, "allowed", "removal cleared by hand")
         return True
+
+    # ------------------------------------------------------------ peers
+    def upsert_peer(self, address: str, **fields) -> None:
+        if self.get_peer(address) is None:
+            cols = ["address"] + list(fields)
+            self.db.execute(f"INSERT INTO peers({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                            [address] + list(fields.values()))
+        elif fields:
+            sets = ",".join(f"{k}=?" for k in fields)
+            self.db.execute(f"UPDATE peers SET {sets} WHERE address=?", list(fields.values()) + [address])
+
+    def get_peer(self, address: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM peers WHERE address=?", (address,)).fetchone()
+        return dict(row) if row else None
+
+    def peers(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM peers ORDER BY name")]
+
+    def replace_peer_items(self, address: str, items: list[dict]) -> None:
+        with self.tx():
+            self.db.execute("DELETE FROM peer_items WHERE address=?", (address,))
+            self.db.executemany(
+                "INSERT OR REPLACE INTO peer_items(address, key, ih, ih2, size, kind, keep, cid) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                [(address, i["ih"] or i["ih2"], i["ih"], i["ih2"], i["size"], i["kind"],
+                  int(i["keep"]), i["cid"]) for i in items])
+
+    def forget_peers_except(self, addresses: set[str]) -> None:
+        """Drop peers (and what they listed) that are no longer in peers.txt."""
+        gone = [r["address"] for r in self.db.execute("SELECT address FROM peers")
+                if r["address"] not in addresses]
+        for a in gone:
+            with self.tx():
+                self.db.execute("DELETE FROM peer_items WHERE address=?", (a,))
+                self.db.execute("DELETE FROM peers WHERE address=?", (a,))
+
+    def peer_overlap(self, address: str) -> int:
+        """How many of a peer's items this node holds too (in the client)."""
+        q = ("SELECT COUNT(*) FROM peer_items p JOIN torrents t ON t.infohash = p.ih "
+             f"WHERE p.address=? AND t.status IN ({','.join('?' * len(IN_CLIENT))})")
+        return self.db.execute(q, (address, *IN_CLIENT)).fetchone()[0]
 
     # ------------------------------------------------------------ events / kv
     def event(self, infohash: str | None, event: str, detail: str = "") -> None:

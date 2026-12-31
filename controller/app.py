@@ -38,14 +38,17 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py allow HASH      let it add a torrent again that you removed by hand
     python app.py manifest        the node manifest: what this node seeds, for other nodes
     python app.py node            this node's IPNS address and its last publish
+    python app.py peers           the other nodes in peers.txt and what they hold
 
 Each cycle it also writes node-manifest.json in the state folder: the finished
 torrents and seed kits this node shares, for other Pharos Ember nodes (see
 manifest.py). With FEDERATION_PUBLISH=true it also publishes that file over
-IPFS under the node's own key, so other nodes can read it (see publish.py).
+IPFS under the node's own key, so other nodes can read it (see publish.py),
+and reads the manifests of the nodes listed in peers.txt (see peers.py).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -60,6 +63,7 @@ import bandwidth
 import kiwix_library
 import manifest
 import sources
+import peers
 from kubo import Kubo, KuboError
 from publish import Publisher
 from qbit import Qbit, QbitError
@@ -109,6 +113,10 @@ class Config:
     federation_publish: bool = env("FEDERATION_PUBLISH", False, bool)
     ipfs_api: str = env("IPFS_API_URL", "http://localhost:5001")
     republish_hours: float = env("FEDERATION_REPUBLISH_HOURS", 12, float)
+    peers_file: str = env("PEERS_FILE", "/config/peers.txt")
+    peer_timeout: float = env("PEER_TIMEOUT_SECONDS", 60, float)
+    peer_max_bytes: int = int(env("PEER_MAX_MB", 4, float) * 1024 * 1024)
+    peer_stale: float = env("PEER_STALE_DAYS", 7, float) * 86400
 
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
@@ -172,6 +180,9 @@ class Allocator:
         self.configured = False
         self.publisher = Publisher(Kubo(cfg.ipfs_api), self.db, now,
                                    republish_seconds=cfg.republish_hours * 3600)
+        self.peer_reader = peers.PeerReader(
+            Kubo(cfg.ipfs_api), self.db, now, max_bytes=cfg.peer_max_bytes,
+            timeout=cfg.peer_timeout, own_address=lambda: self.publisher.state().get("name"))
 
     # ---- setup
     def configure_qbit(self) -> None:
@@ -252,6 +263,7 @@ class Allocator:
         if summary["added"]:
             books = kiwix_library.refresh(c.library_file, c.complete_dir)
         self.write_manifest()
+        self.read_peers()
         items = kiwix_library.count_items(c.complete_dir)
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
                                     "items": items, **summary})
@@ -292,6 +304,21 @@ class Allocator:
             except Exception as exc:
                 log.warning("could not publish the node manifest: %s", exc)
         return m
+
+    def read_peers(self) -> dict | None:
+        """Read the manifests of the nodes in peers.txt. Only reads and
+        records; a problem here never stops the cycle."""
+        try:
+            listed = peers.read_peers(self.cfg.peers_file)
+            if not listed and not self.db.peers():
+                return None
+            result = self.peer_reader.read_all(listed)
+            if listed:
+                log.info("peers: %d read, %d not reachable", len(result["ok"]), len(result["failed"]))
+            return result
+        except Exception as exc:
+            log.warning("could not read peers: %s", exc)
+            return None
 
     def sync(self, ours: list[dict], present: set[str]) -> None:
         """Bring the database in line with what qBittorrent actually holds."""
@@ -661,6 +688,23 @@ def cli(cfg: Config, args: list[str]) -> int:
         if st.get("error"):
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["error_at"]))
             print(f"last attempt failed:  {when}: {st['error']}")
+    elif cmd == "peers":
+        rows = db.peers()
+        if not rows:
+            print(f"no peers yet: add other nodes' addresses to peers.txt ({cfg.peers_file})")
+            return 0
+        now = time.time()
+        for p in rows:
+            seen = (time.strftime("%Y-%m-%d %H:%M", time.localtime(p["last_ok_at"]))
+                    if p["last_ok_at"] else "never")
+            stale = " (stale)" if not p["last_ok_at"] or now - p["last_ok_at"] > cfg.peer_stale else ""
+            kits = len(json.loads(p["kits"] or "[]"))
+            print(f"{p['name']:16} {p['trust']:8} {p['address'][:16]}...  last read {seen}{stale}")
+            if p["last_ok_at"]:
+                print(f"{'':16} {p['items'] or 0} item(s), {_fmt_size(p['bytes'])}, {kits} seed kit(s); "
+                      f"{db.peer_overlap(p['address'])} of them also on this node")
+            if p["error"]:
+                print(f"{'':16} last try failed: {p['error']}")
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")

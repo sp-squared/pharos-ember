@@ -22,19 +22,24 @@ class Kubo:
         self.timeout = timeout
         self.s = session or requests.Session()
 
-    def _call(self, path: str, params=None, files=None, timeout: float | None = None) -> dict:
+    def _post(self, path: str, params=None, files=None, timeout: float | None = None,
+              stream: bool = False) -> requests.Response:
         try:
             r = self.s.post(f"{self.base}/{path}", params=params, files=files,
-                            timeout=timeout or self.timeout)
+                            timeout=timeout or self.timeout, stream=stream)
         except requests.RequestException as exc:
             raise KuboError(f"{path}: Kubo not reachable ({exc.__class__.__name__})") from exc
-        text = r.text.strip()
         if r.status_code >= 400:
+            text = r.text.strip()
             try:
                 msg = json.loads(text).get("Message") or text
             except ValueError:
                 msg = text
             raise KuboError(f"{path}: HTTP {r.status_code} {msg[:200]}")
+        return r
+
+    def _call(self, path: str, params=None, files=None, timeout: float | None = None) -> dict:
+        text = self._post(path, params, files, timeout).text.strip()
         # some calls stream one JSON object per line; the last one is the result
         last = text.splitlines()[-1] if text else "{}"
         try:
@@ -67,6 +72,29 @@ class Kubo:
                                           "ttl": ttl, "ipns-base": "base36",
                                           "allow-offline": "false"}, timeout=timeout)
         return out["Name"]
+
+    def resolve(self, name: str, timeout: float = 60) -> str:
+        """The /ipfs/<cid> path an IPNS name points to now (asks the network,
+        not Kubo's cache)."""
+        out = self._call("name/resolve", {"arg": f"/ipns/{name}", "recursive": "true",
+                                          "nocache": "true"}, timeout=timeout)
+        return out["Path"]
+
+    def cat(self, path: str, max_bytes: int, timeout: float = 60) -> bytes:
+        """The bytes at an /ipfs/ path, refusing anything over max_bytes."""
+        r = self._post("cat", {"arg": path, "length": str(max_bytes + 1)}, timeout=timeout,
+                       stream=True)
+        data = bytearray()
+        try:
+            for chunk in r.iter_content(64 * 1024):
+                data += chunk
+                if len(data) > max_bytes:
+                    raise KuboError(f"cat: {path} is over {max_bytes} bytes")
+        except requests.RequestException as exc:
+            raise KuboError(f"cat: {path}: {exc.__class__.__name__}") from exc
+        finally:
+            r.close()
+        return bytes(data)
 
     def unpin(self, cid: str) -> None:
         try:
