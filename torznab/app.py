@@ -9,6 +9,13 @@ can add it as a generic Torznab indexer and *arr apps can search it.
     GET /api?t=movie&q=...  /api?t=music&q=...
     GET /dl/<item id>                        the .torrent (or a redirect to it)
     GET /health
+
+and a search page for people, over the catalog and the books already on
+this node (library.py, search_page.py):
+
+    GET /                                    search page
+    GET /search?q=...&where=all|node|catalog&cat=books|audiobooks|...&page=N
+    GET /books/<path>                        a finished file (read-only), or a folder listing
 """
 from __future__ import annotations
 
@@ -16,6 +23,7 @@ import email.utils
 import logging
 import os
 import re
+import mimetypes
 import threading
 import time
 import urllib.parse
@@ -26,7 +34,9 @@ from xml.etree import ElementTree as ET
 import requests
 
 import importers
+import search_page
 from catalog import CATEGORIES, SUBCATS, Catalog
+from library import Library
 from torrents import magnet_link, webseed_torrent
 
 log = logging.getLogger("torznab")
@@ -59,6 +69,12 @@ class Settings:
         self.gutenberg_max_bytes = env_int("GUTENBERG_MAX_MB", 100) * 1024 * 1024
         self.estimated_book_bytes = env_int("ESTIMATED_BOOK_KB", 1024) * 1024
         self.trackers = [t.strip() for t in os.environ.get("TRACKERS", "").split(",") if t.strip()]
+        # search page: finished books (read-only), and where the browser finds
+        # the Kiwix reader and the IPFS gateway (blank = this host, ports 8081/8082)
+        self.library_dir = os.environ.get("LIBRARY_DIR", "/library/complete")
+        self.library_scan_seconds = env_int("LIBRARY_SCAN_SECONDS", 300)
+        self.reader_url = os.environ.get("READER_URL", "").rstrip("/")
+        self.ipfs_gateway_url = os.environ.get("IPFS_GATEWAY_URL", "").rstrip("/")
 
 
 # ------------------------------------------------------------------ dates
@@ -171,6 +187,7 @@ class Node:
         os.makedirs(os.path.join(settings.data_dir, "torrents"), exist_ok=True)
         self.catalog = Catalog(os.path.join(settings.data_dir, "catalog.db"))
         self.http = http or importers.session()
+        self.library = Library(settings.library_dir, self.catalog, settings.library_scan_seconds)
         self.status: dict[str, dict] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -235,6 +252,16 @@ class Node:
 
 
 # ------------------------------------------------------------------ HTTP
+BOOK_TYPES = {".epub": "application/epub+zip", ".zim": "application/octet-stream",
+              ".mobi": "application/x-mobipocket-ebook", ".azw3": "application/vnd.amazon.ebook",
+              ".djvu": "image/vnd.djvu", ".m4b": "audio/mp4", ".opus": "audio/ogg",
+              ".ogv": "video/ogg", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8"}
+# types a browser runs scripts in: served sandboxed
+ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml",
+                "application/xml"}
+PAGE_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+                                           "img-src 'self'; form-action 'self'; frame-ancestors 'none'"}
 FUNCTIONS = {"search": None, "book": [7000, 3030], "movie": [2000], "music": [3000],
              "audio": [3000], "tvsearch": "unsupported", "tv-search": "unsupported"}
 
@@ -284,14 +311,118 @@ def make_handler(node: Node):
                     return self._api(params)
                 if path.startswith("/dl/"):
                     return self._download(urllib.parse.unquote(path[4:]), params)
-                if path == "/":
-                    msg = (f"New Alexandria Torznab indexer: {node.catalog.count()} items.\n"
-                           f"Add {self._base()}/api to Prowlarr as a Generic Torznab indexer.\n")
-                    return self._send(200, msg.encode(), "text/plain; charset=utf-8")
+                if path in ("/", "/search"):
+                    return self._search(params)
+                if path == "/books" or path.startswith("/books/"):
+                    return self._book(urllib.parse.unquote(parts.path[len("/books"):]), params)
                 return self._send(404, b"not found", "text/plain")
             except Exception as exc:
                 log.exception("request failed")
                 return self._send(500, error_xml(900, f"Internal error: {exc}"[:200]))
+
+        # ---------------------------------------------------- search page
+        def _links(self) -> search_page.Links:
+            host = urllib.parse.urlsplit(self._base()).hostname or "localhost"
+            if ":" in host:
+                host = f"[{host}]"                      # IPv6
+            return search_page.Links(settings.reader_url or f"http://{host}:8081",
+                                     settings.ipfs_gateway_url or f"http://{host}:8082")
+
+        def _search(self, params):
+            first = lambda k: params.get(k, [""])[0].strip()
+            q = first("q")[:200]
+            where = first("where") if first("where") in ("node", "catalog") else "all"
+            cat = first("cat") if first("cat") in search_page.FILTER_CATS else ""
+            try:
+                page = max(1, min(10_000, int(first("page") or 1)))
+            except ValueError:
+                page = 1
+            lib = node.library
+            node_part = catalog_part = None
+            if where in ("all", "node"):
+                size = search_page.PREVIEW_NODE if where == "all" else search_page.PAGE_SIZE
+                node_part = lib.search(q, limit=size, offset=(page - 1) * size if where == "node" else 0)
+            if where in ("all", "catalog"):
+                size = search_page.PREVIEW_CATALOG if where == "all" else search_page.PAGE_SIZE
+                catalog_part = node.catalog.search(
+                    q=q, cats=search_page.FILTER_CATS[cat], limit=size,
+                    offset=(page - 1) * size if where == "catalog" else 0, with_total=True)
+            stats = {"books": lib.count, "catalog": node.catalog.count(),
+                     "scanned_at": lib.scanned_at, "library_error": lib.error,
+                     "scan_minutes": max(1, round(settings.library_scan_seconds / 60)),
+                     "api_url": self._base() + "/api"}
+            body = search_page.render(q=q, where=where, cat=cat, page=page, node=node_part,
+                                      catalog=catalog_part, links=self._links(), stats=stats,
+                                      path_for=lib.entry_for)
+            return self._send(200, body, "text/html; charset=utf-8", PAGE_HEADERS)
+
+        def _book(self, rel: str, params):
+            full = node.library.resolve(rel)
+            if full is None:
+                return self._send(404, b"not found", "text/plain")
+            if os.path.isdir(full):
+                if not self.path.split("?", 1)[0].endswith("/"):
+                    return self._send(301, b"", "text/plain",
+                                      {"Location": self.path.split("?", 1)[0] + "/"})
+                entries = []
+                for name in sorted(os.listdir(full), key=str.lower):
+                    p = os.path.join(full, name)
+                    if node.library.resolve(f"{rel}/{name}") is None:
+                        continue                             # hidden, partial or outside
+                    is_dir = os.path.isdir(p)
+                    entries.append((name, is_dir, 0 if is_dir else os.path.getsize(p)))
+                entries.sort(key=lambda e: (not e[1], e[0].lower()))
+                return self._send(200, search_page.render_folder(rel, entries),
+                                  "text/html; charset=utf-8", PAGE_HEADERS)
+            return self._send_file(full, download=params.get("download", [""])[0] == "1")
+
+        def _send_file(self, full: str, download: bool):
+            size = os.path.getsize(full)
+            name = os.path.basename(full)
+            ctype = BOOK_TYPES.get(os.path.splitext(name)[1].lower()) or \
+                mimetypes.guess_type(name)[0] or "application/octet-stream"
+            headers = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff",
+                       "Content-Disposition": ("attachment" if download else "inline")
+                       + "; filename*=UTF-8''" + urllib.parse.quote(name)}
+            if ctype.split(";")[0] in ACTIVE_TYPES:
+                # a page or picture from a torrent can't run scripts on this site
+                headers["Content-Security-Policy"] = "sandbox"
+            start, end = 0, size - 1
+            rng = self.headers.get("Range", "")
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            status = 200
+            if m and size and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                else:                                       # last N bytes
+                    start = max(0, size - int(m.group(2)))
+                if start >= size or start > end:
+                    return self._send(416, b"", "text/plain",
+                                      {"Content-Range": f"bytes */{size}"})
+                status = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            length = end - start + 1 if size else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command == "HEAD" or not length:
+                return
+            with open(full, "rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return                               # the browser stopped reading
+                    left -= len(chunk)
 
         def _api(self, params):
             if not self._authorised(params):
@@ -360,6 +491,7 @@ def main():
     settings = Settings()
     node = Node(settings)
     threading.Thread(target=node.refresh_forever, daemon=True, name="refresh").start()
+    threading.Thread(target=node.library.scan_forever, daemon=True, name="library").start()
     server = ThreadingHTTPServer(("0.0.0.0", settings.port), make_handler(node))
     log.info("listening on :%d with %d catalog items", settings.port, node.catalog.count())
     server.serve_forever()

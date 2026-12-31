@@ -4,7 +4,8 @@
 #
 #   qBittorrent WebUI  http://localhost:8080   (published by gluetun)
 #   Kiwix reader       http://localhost:8081
-#   Torznab indexer    http://localhost:9090   (add to Prowlarr, see torznab/README.md)
+#   Search page        http://localhost:9090   (catalog + books on this node)
+#   Torznab indexer    http://localhost:9090/api   (add to Prowlarr, see torznab/README.md)
 #   IPFS WebUI         http://localhost:5001/webui   (Kubo, published by gluetun)
 #   IPFS gateway       http://localhost:8082/ipfs/<cid>
 #
@@ -182,7 +183,8 @@ services:
     restart: unless-stopped
 
   torznab:
-    # Catalog of open collections served as a Torznab indexer for Prowlarr.
+    # Catalog of open collections served as a Torznab indexer for Prowlarr,
+    # and the search page over that catalog and the books on this node.
     # It only reads public catalogs over HTTPS, so it stays off the VPN.
     build: ./torznab
     container_name: alexandria-torznab
@@ -193,9 +195,17 @@ services:
       - REFRESH_HOURS=${TORZNAB_REFRESH_HOURS:-168}
       - IA_MAX_ITEMS=${TORZNAB_IA_MAX_ITEMS:-10000}
       - TZ=${TZ:-America/Los_Angeles}
+      # search page at http://localhost:9090: finished books are re-read every
+      # LIBRARY_SCAN_SECONDS; READER_URL / IPFS_GATEWAY_URL only if those aren't
+      # on this host's ports 8081 / 8082
+      - LIBRARY_DIR=/library/complete
+      - LIBRARY_SCAN_SECONDS=${LIBRARY_SCAN_SECONDS:-300}
+      - READER_URL=${READER_URL:-}
+      - IPFS_GATEWAY_URL=${IPFS_GATEWAY_URL:-}
     volumes:
       - torznab-data:/data                         # SQLite catalog; see archive-controller
       - ./torznab/sources.txt:/config/sources.txt:ro
+      - ${DATA_DIR}/library:/library:ro            # the search page reads finished books, never writes
     ports:
       - "${TORZNAB_BIND:-127.0.0.1}:9090:9090"
     deploy:
