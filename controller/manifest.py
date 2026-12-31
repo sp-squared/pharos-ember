@@ -15,6 +15,9 @@ What it holds, on purpose, is only what another node needs:
            pinned in IPFS
     kits   one per seed kit: name, magnet link, the folder's IPFS CID and the
            SHA-256 of its MANIFEST.sha256
+    peers  only with FEDERATION_GOSSIP_SHARE=true: the IPNS addresses of the
+           nodes in this node's peers.txt that it read lately, minus those
+           marked `private` (no names), so other nodes can find them
 
 What it leaves out: names of works and folders, local paths, the quota, free
 space, feeds.txt, IP addresses, VPN settings, and anything still downloading
@@ -112,12 +115,14 @@ def magnet(v1: str | None, v2: str | None, name: str) -> str:
 
 
 def build(torrents: list[dict], rows: dict[str, dict], kits: dict[str, dict],
-          keep_tag: str, now: float, node: str | None = None) -> dict:
+          keep_tag: str, now: float, node: str | None = None,
+          peers: list[str] | None = None) -> dict:
     """The manifest for the torrents in the archive category.
 
     torrents  qBittorrent's torrent list for the category
     rows      the controller's database rows by infohash (for `source`, `keep`)
     kits      read_kits(complete_dir)
+    peers     addresses to share (FEDERATION_GOSSIP_SHARE), or None to share none
     """
     items, kit_entries = {}, []
     for t in torrents:
@@ -148,13 +153,17 @@ def build(torrents: list[dict], rows: dict[str, dict], kits: dict[str, dict],
         if kit is not None:
             kit_entries.append({"kit": name, "magnet": magnet(v1, v2, name),
                                 "cid": kit["cid"], "manifest_sha256": kit["manifest_sha256"]})
-    return {
+    out = {
         "schema": SCHEMA,
         "node": node,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "items": [items[k] for k in sorted(items)],
         "kits": sorted(kit_entries, key=lambda k: k["kit"]),
     }
+    if peers:
+        # optional field: nodes running an earlier version ignore it
+        out["peers"] = [{"address": a} for a in sorted(set(peers)) if a != node][:100]
+    return out
 
 
 def dumps(manifest: dict) -> str:

@@ -39,13 +39,22 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py allow HASH      let it add a torrent again that you removed by hand
     python app.py manifest        the node manifest: what this node seeds, for other nodes
     python app.py node            this node's IPNS address and its last publish
-    python app.py peers           the other nodes in peers.txt and what they hold
+    python app.py peers           the other nodes in peers.txt (and found through them) and what they hold
+    python app.py alerts          rescue alerts received from other nodes, and those sent
 
 Each cycle it also writes node-manifest.json in the state folder: the finished
 torrents and seed kits this node shares, for other Pharos Ember nodes (see
 manifest.py). With FEDERATION_PUBLISH=true it also publishes that file over
 IPFS under the node's own key, so other nodes can read it (see publish.py),
-and reads the manifests of the nodes listed in peers.txt (see peers.py).
+and reads the manifests of the nodes listed in peers.txt (see peers.py),
+and, with FEDERATION_GOSSIP, of the nodes those share. With FEDERATION_ALERTS
+it sends and receives rescue alerts over IPFS PubSub for works down to their
+last seeder (see alerts.py).
+
+Before adding a torrent it checks that it doesn't hold the same files already
+under another infohash (a ZIM offered by two feeds in two torrents, a seed kit
+with the same CID from a peer); see content.py. CONTENT_DEDUP=false turns
+that off.
 """
 from __future__ import annotations
 
@@ -61,13 +70,15 @@ from dataclasses import dataclass
 
 import requests
 
+import alerts
 import bandwidth
+import content
 import kiwix_library
 import manifest
 import sources
 import peers
 from kubo import Kubo, KuboError
-from publish import Publisher
+from publish import KEY_NAME, Publisher
 from qbit import Qbit, QbitError
 from statedb import IN_CLIENT, StateDB
 from torrentmeta import TorrentInfo, scrape_seeders
@@ -132,6 +143,21 @@ class Config:
     # imports from `mirror` peers: total size cap (-1 = 10% of MAX_STORAGE_GB) and per cycle
     peer_import_gb: float = env("PEER_IMPORT_MAX_GB", -1, float)
     peer_import_per_cycle: int = env("PEER_IMPORT_MAX_PER_CYCLE", 5, int)
+    # friends of friends (peers.py): share the peers.txt addresses / read the ones peers share
+    gossip_share: bool = env("FEDERATION_GOSSIP_SHARE", False, bool)
+    gossip: bool = env("FEDERATION_GOSSIP", False, bool)
+    gossip_depth: int = env("FEDERATION_GOSSIP_DEPTH", 1, int)
+    gossip_max_peers: int = env("FEDERATION_GOSSIP_MAX_PEERS", 20, int)
+    gossip_per_peer: int = env("FEDERATION_GOSSIP_PER_PEER", 10, int)
+    # rescue alerts over IPFS PubSub (alerts.py); needs FEDERATION_PUBLISH for the key
+    alerts: bool = env("FEDERATION_ALERTS", False, bool)
+    alert_repeat: float = env("FEDERATION_ALERT_REPEAT_HOURS", 24, float) * 3600
+    alert_max_per_hour: int = env("FEDERATION_ALERT_MAX_PER_HOUR", 20, int)
+    alert_keep: float = env("FEDERATION_ALERT_DAYS", 3, float) * 86400
+    alert_min_cycle: float = env("ALERT_MIN_CYCLE_SECONDS", 600, float)
+    # skip torrents whose files this node already holds under another infohash (content.py)
+    dedup: bool = env("CONTENT_DEDUP", True, bool)
+    max_exports: int = env("MAX_EXPORTS_PER_CYCLE", 20, int)
 
     @property
     def peer_import_cap(self) -> int:
@@ -144,6 +170,7 @@ class Config:
             raise ValueError(f"OVER_QUOTA_ACTION must be one of {', '.join(OVER_QUOTA_ACTIONS)}")
         # qBittorrent speed limits from .env; a typo stops the controller at start
         self.limits = bandwidth.preferences(lambda k: os.environ.get(k, ""))
+        peers.Gossip(self.gossip_depth, self.gossip_max_peers, self.gossip_per_peer)  # checks them
 
     @property
     def complete_dir(self):
@@ -208,6 +235,19 @@ class Allocator:
             timeout=cfg.peer_timeout, own_address=lambda: self.publisher.state().get("name"),
             max_reads=cfg.peer_reads, interval=cfg.peer_interval,
             max_total_items=cfg.peer_max_items)
+        self.alerts = alerts.RescueAlerts(
+            Kubo(cfg.ipfs_api), self.db, now, KEY_NAME, repeat_seconds=cfg.alert_repeat,
+            max_per_hour=cfg.alert_max_per_hour, keep_seconds=cfg.alert_keep,
+            peer_stale=cfg.peer_stale)
+        self.listener: alerts.Listener | None = None
+        self.last_cycle_at = 0.0
+
+    def start_listener(self) -> None:
+        """Listen for rescue alerts (FEDERATION_ALERTS) in a background thread."""
+        if self.cfg.alerts and self.listener is None:
+            self.listener = alerts.Listener(Kubo(self.cfg.ipfs_api))
+            self.listener.start()
+            log.info("rescue alerts: listening on IPFS PubSub topic %s", alerts.TOPIC)
 
     # ---- setup
     def configure_qbit(self) -> None:
@@ -238,6 +278,7 @@ class Allocator:
     # ---- one pass
     def run_once(self) -> dict:
         c = self.cfg
+        self.last_cycle_at = self.now()
         books = kiwix_library.refresh(c.library_file, c.complete_dir)
         if not self.configured:
             self.configure_qbit()
@@ -246,7 +287,10 @@ class Allocator:
         ours = [t for t in everything if t.get("category") == c.category]
         self.sync(ours, {t["hash"].lower() for t in everything})
         summary = {"added": [], "pruned": [], "over_quota": [], "restarted": [],
-                   "disk_low": None, "held_for_disk": []}
+                   "disk_low": None, "held_for_disk": [], "duplicates": []}
+        self.poll_alerts()
+        if c.dedup:
+            self.index_content(ours)
 
         summary["over_quota"] = self.handle_over_quota(ours)
         if summary["over_quota"] and c.over_quota == "remove":
@@ -272,6 +316,9 @@ class Allocator:
                 if (imports >= c.peer_import_per_cycle or not size
                         or import_used + size > c.peer_import_cap or size > available):
                     continue
+            if self.duplicate(cand):         # its files are here already (content.py)
+                summary["duplicates"].append(cand["name"])
+                continue
             if size is None:                 # magnet with unknown size: one at a time
                 if pending or available <= 0:
                     continue
@@ -308,6 +355,7 @@ class Allocator:
                         len(summary["held_for_disk"]))
         else:
             self.write_manifest()
+            summary["alerts_sent"] = self.send_alerts(ours)
             self.read_peers()
         items = kiwix_library.count_items(c.complete_dir)
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
@@ -335,7 +383,7 @@ class Allocator:
             ours = self.qb.torrents(category=c.category)
             rows = {r["infohash"]: r for r in self.db.all()}
             m = manifest.build(ours, rows, manifest.read_kits(c.complete_dir), c.keep_tag,
-                               self.now(), node=node)
+                               self.now(), node=node, peers=self.shared_peers())
             if manifest.write(c.manifest_file, m):
                 log.info("node manifest: %d finished item(s), %d seed kit(s)",
                          len(m["items"]), len(m["kits"]))
@@ -350,21 +398,158 @@ class Allocator:
                 log.warning("could not publish the node manifest: %s", exc)
         return m
 
+    def shared_peers(self) -> list[str] | None:
+        """FEDERATION_GOSSIP_SHARE: the addresses in peers.txt, minus `private`
+        ones, that were read within PEER_STALE_DAYS. Never names, never peers
+        this node only found through others."""
+        c = self.cfg
+        if not c.gossip_share:
+            return None
+        listed = {p.address for p in peers.read_peers(c.peers_file) if not p.private}
+        return self.db.shareable_peers(listed, self.now() - c.peer_stale)
+
     def read_peers(self) -> dict | None:
-        """Read the manifests of the nodes in peers.txt. Only reads and
-        records; a problem here never stops the cycle."""
+        """Read the manifests of the nodes in peers.txt and, with
+        FEDERATION_GOSSIP, the nodes they share. Only reads and records; a
+        problem here never stops the cycle."""
+        c = self.cfg
         try:
-            listed = peers.read_peers(self.cfg.peers_file)
+            listed = peers.read_peers(c.peers_file)
             if not listed and not self.db.peers():
                 return None
-            result = self.peer_reader.read_all(listed)
+            gossip = None
+            if c.gossip:
+                gossip = peers.Gossip(c.gossip_depth, c.gossip_max_peers, c.gossip_per_peer,
+                                      since=self.now() - c.peer_stale)
+            result = self.peer_reader.read_all(listed, gossip)
             if listed:
-                log.info("peers: %d read, %d not reachable, %d not due yet", len(result["ok"]),
-                         len(result["failed"]), len(result["waiting"]))
+                found = f", {len(result['found'])} found through them" if gossip else ""
+                log.info("peers: %d read, %d not reachable, %d not due yet%s", len(result["ok"]),
+                         len(result["failed"]), len(result["waiting"]), found)
             return result
         except Exception as exc:
             log.warning("could not read peers: %s", exc)
             return None
+
+    # ---- rescue alerts (alerts.py)
+    def send_alerts(self, ours: list[dict]) -> list[str]:
+        """FEDERATION_ALERTS with FEDERATION_PUBLISH: alert other nodes about
+        works down to one seeder. Never stops the cycle."""
+        c = self.cfg
+        if not (c.alerts and c.federation_publish):
+            return []
+        try:
+            rows = {r["infohash"]: r for r in self.db.all()}
+            return self.alerts.send(ours, rows, self.publisher.state().get("name"))
+        except Exception as exc:
+            log.warning("rescue alerts: could not send: %s", exc)
+            return []
+
+    def poll_alerts(self) -> int:
+        """Check and store the alerts the listener queued. Returns how many
+        concern a work this node could add (its feeds list it, or a mirror
+        peer holds it), so the main loop can start a cycle early."""
+        if self.listener is None:
+            return 0
+        try:
+            msgs = self.listener.drain()
+            if not msgs:
+                return 0
+            kept = self.alerts.receive(msgs, own=self.publisher.state().get("name"))
+        except Exception as exc:
+            log.warning("rescue alerts: could not read them: %s", exc)
+            return 0
+        n = 0
+        for a in kept:
+            row = self.db.get(a["ih"])
+            if (row and row["status"] == "candidate") or self.db.mirror_holds(a["ih"]):
+                n += 1
+            elif not row or row["status"] not in IN_CLIENT:
+                log.info("rescue alert for %s: your feeds don't list it and no mirror peer "
+                         "holds it, so it isn't added (magnet:?xt=urn:btih:%s)", a["ih"], a["ih"])
+        return n
+
+    def rescue_wanted(self) -> dict[str, int]:
+        if not self.cfg.alerts:
+            return {}
+        try:
+            return self.alerts.wanted()
+        except Exception as exc:
+            log.warning("rescue alerts: %s", exc)
+            return {}
+
+    # ---- content dedup (content.py)
+    def index_content(self, ours: list[dict]) -> None:
+        """Record the content keys of every torrent in our category that
+        has none yet: from the cached .torrent, or exported from qBittorrent
+        once its metadata is in (up to MAX_EXPORTS_PER_CYCLE). Seed kits also
+        get their IPFS CID. Never stops the cycle."""
+        try:
+            kits = manifest.read_kits(self.cfg.complete_dir)
+        except Exception:
+            kits = {}
+        exports = 0
+        for t in ours:
+            ih = t["hash"].lower()
+            try:
+                kit = kits.get(t.get("name") or "")
+                if kit and kit.get("cid"):
+                    self.db.add_content(ih, f"cid:{kit['cid']}")
+                if self.db.has_content(ih) and any(
+                        not k.startswith("cid:") for k, _ in self.db.content_keys(ih)):
+                    continue
+                data = self._load_torrent(ih)
+                if data is None:
+                    if alloc_size(t) == 0 or exports >= self.cfg.max_exports:
+                        continue
+                    tried = self.db.get_kv(f"export_failed:{ih}")
+                    if tried and self.now() - tried < self.cfg.retry_failed:
+                        continue
+                    exports += 1
+                    try:
+                        data = self.qb.export(ih)
+                        TorrentInfo.from_bytes(data)          # a real .torrent?
+                    except Exception as exc:
+                        log.debug("could not export %s from qBittorrent: %s", ih, exc)
+                        self.db.set_kv(f"export_failed:{ih}", self.now())
+                        continue
+                    self._save_torrent(ih, data)
+                self._index(ih, data)
+            except Exception as exc:
+                log.debug("could not index the content of %s: %s", ih, exc)
+
+    def _index(self, infohash: str, data: bytes) -> dict | None:
+        try:
+            desc = content.from_torrent(data)
+        except Exception as exc:
+            log.debug("could not read the files of %s: %s", infohash, exc)
+            return None
+        keep = [(k, n) for k, n in self.db.content_keys(infohash) if k.startswith("cid:")]
+        self.db.set_content(infohash, content.keys_for(desc) + keep)
+        return desc
+
+    def duplicate(self, cand: dict) -> str | None:
+        """CONTENT_DEDUP: the infohash of a torrent in qBittorrent that holds
+        the same files as this candidate, or None. Logged once per pair."""
+        if not self.cfg.dedup:
+            return None
+        ih = cand["infohash"]
+        try:
+            data = self._load_torrent(ih)
+            desc = content.from_torrent(data) if data else None
+            extra = [f"btmh:{cand['ih2']}"] if cand.get("ih2") else []
+            if cand.get("cid"):
+                extra.append(f"cid:{cand['cid']}")
+            dup = content.duplicate_of(self.db, ih, desc, extra)
+        except Exception as exc:
+            log.debug("could not check %s for duplicates: %s", ih, exc)
+            return None
+        if dup and self.db.get_kv(f"duplicate:{ih}") != dup:
+            self.db.set_kv(f"duplicate:{ih}", dup)
+            other = (self.db.get(dup) or {}).get("name") or dup
+            self.db.event(ih, "duplicate", f"same files as {other} ({dup}); not added")
+            log.info("not adding %s: its files are already here in %s", cand["name"], other)
+        return dup
 
     def sync(self, ours: list[dict], present: set[str]) -> None:
         """Bring the database in line with what qBittorrent actually holds."""
@@ -410,7 +595,9 @@ class Allocator:
         c, now = self.cfg, self.now()
         lookups, out, seen = 0, [], set()
         copies = self.peer_copies()
+        wanted = self.rescue_wanted()
         listed: set[str] = set()
+        by_ih: dict[str, dict] = {}
         for line in sources.read_feed_lines(c.feeds_file):
             try:
                 expanded = sources.expand(line, self.http, ia_rows=c.ia_rows)
@@ -431,25 +618,35 @@ class Allocator:
                     if meta is None:
                         continue
                 ih = meta["infohash"]
+                if ih in by_ih:
+                    # the same torrent from a second feed line or URL: one candidate,
+                    # pinned if either line pins it
+                    if cand.keep and not by_ih[ih]["keep"]:
+                        by_ih[ih]["keep"] = True
+                        self.db.upsert(ih, keep=1)
+                    continue
                 listed.add(ih)
                 self.db.upsert(ih, name=meta["name"], url=cand.url, source=cand.source,
                                size=meta["size"], keep=int(cand.keep))
                 if ih in present or self.db.blocked(ih, c.cooldown):
                     continue
-                out.append({**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
-                            "seeders": self.seeders(ih, meta["trackers"]),
-                            "copies": copies.get(ih, 0)})
-        out += self.mirror_candidates(present, listed, copies)
-        # pinned first; then fewest copies on the other nodes in peers.txt (up to
-        # FEDERATION_TARGET_COPIES: past that, all count as covered); then fewest
-        # swarm seeders, unknown seeder counts last
+                by_ih[ih] = {**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
+                             "seeders": self.seeders(ih, meta["trackers"]),
+                             "copies": copies.get(ih, 0), "rescue": ih in wanted}
+                out.append(by_ih[ih])
+        out += self.mirror_candidates(present, listed, copies, wanted)
+        # pinned first; then works other nodes sent a rescue alert for; then fewest
+        # copies on the other nodes in peers.txt (up to FEDERATION_TARGET_COPIES:
+        # past that, all count as covered); then fewest swarm seeders, unknown
+        # seeder counts last
         cap = max(c.target_copies, 0)
-        out.sort(key=lambda m: (not m["keep"], min(m["copies"], cap), m["seeders"] is None,
-                                m["seeders"] or 0))
+        out.sort(key=lambda m: (not m["keep"], not m.get("rescue"), min(m["copies"], cap),
+                                m["seeders"] is None, m["seeders"] or 0))
         return out
 
     def mirror_candidates(self, present: set[str], listed: set[str],
-                          copies: dict[str, int]) -> list[dict]:
+                          copies: dict[str, int], wanted: dict[str, int] | None = None
+                          ) -> list[dict]:
         """Works that `mirror` peers hold and this node's feeds don't list.
         Added by magnet, within PEER_IMPORT_MAX_GB and PEER_IMPORT_MAX_PER_CYCLE
         (see run_once); `coverage` peers never add anything."""
@@ -474,7 +671,9 @@ class Allocator:
                         "size": r["size"], "trackers": [],
                         "url": manifest.magnet(ih, r["ih2"], kit or ih),
                         "keep": False, "source": f"peer:{r['peer']}", "seeders": None,
-                        "copies": max(copies.get(ih, 0), 1), "import": True})
+                        "copies": max(copies.get(ih, 0), 1), "import": True,
+                        "ih2": r.get("ih2"), "cid": r.get("cid"),
+                        "rescue": ih in (wanted or {})})
         return out
 
     def check_peer_kits(self, ours: list[dict]) -> list[str]:
@@ -536,6 +735,8 @@ class Allocator:
                 resp.raise_for_status()
                 info = TorrentInfo.from_bytes(resp.content)
                 self._save_torrent(info.infohash, resp.content)
+                if self.cfg.dedup:
+                    self._index(info.infohash, resp.content)
                 meta = {"infohash": info.infohash, "name": info.name,
                         "size": info.total_size, "trackers": info.trackers}
         except Exception as exc:
@@ -588,6 +789,10 @@ class Allocator:
         if cand.get("import"):            # not in feeds.txt, so not recorded yet
             extra = {"name": cand["name"], "url": cand["url"], "source": cand["source"],
                      "size": cand["size"], "keep": 0}
+            if cand.get("cid"):           # a seed kit's CID: the same kit isn't fetched twice
+                self.db.add_content(cand["infohash"], f"cid:{cand['cid']}")
+            if cand.get("ih2"):
+                self.db.add_content(cand["infohash"], f"btmh:{cand['ih2']}")
         self.db.set_status(cand["infohash"], "added", f"from {cand['source'] or cand['url']}",
                            added_at=self.now(), removed_at=None, removed_reason=None, **extra)
         log.info("added %s (%s, %s seeders%s)", cand["name"],
@@ -928,7 +1133,9 @@ def cli(cfg: Config, args: list[str]) -> int:
                     if p["last_ok_at"] else "never")
             stale = " (stale)" if not p["last_ok_at"] or now - p["last_ok_at"] > cfg.peer_stale else ""
             kits = len(json.loads(p["kits"] or "[]"))
-            print(f"{p['name']:16} {p['trust']:8} {p['address'][:16]}...  last read {seen}{stale}")
+            found = f"  found through {p['via']}" if p.get("via") else ""
+            print(f"{p['name']:16} {p['trust']:8} {p['address'][:16]}...  last read {seen}{stale}"
+                  f"{found}")
             if p["last_ok_at"]:
                 print(f"{'':16} {p['items'] or 0} item(s), {_fmt_size(p['bytes'])}, {kits} seed kit(s); "
                       f"{db.peer_overlap(p['address'])} of them also on this node")
@@ -936,6 +1143,24 @@ def cli(cfg: Config, args: list[str]) -> int:
                 fails = p.get("fails") or 0
                 print(f"{'':16} last try failed: {p['error']}"
                       + (f" ({fails} times in a row, so it's tried less often)" if fails > 1 else ""))
+    elif cmd == "alerts":
+        if not cfg.alerts:
+            print("rescue alerts are off (FEDERATION_ALERTS=false in .env)")
+        now = time.time()
+        got = db.alerts(now - cfg.alert_keep)
+        print(f"received in the last {cfg.alert_keep / 86400:g} day(s): {len(got)}")
+        for a in got:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["received_at"]))
+            here = f"here: {a['status']}" if a["status"] else "not in your feeds"
+            print(f"  {when}  {a['ih']}  {_fmt_size(a['size']):>10}  {a['kind']:7} from "
+                  f"{a['peer'] or a['address'][:16]}  ({a['seeders']} seeder left; {here})"
+                  + (f"  {a['name']}" if a["name"] else ""))
+        sent = db.db.execute("SELECT s.*, t.name FROM alerts_sent s LEFT JOIN torrents t "
+                             "ON t.infohash = s.ih ORDER BY s.at DESC LIMIT 50").fetchall()
+        print(f"sent by this node (last {len(sent)}):")
+        for r in sent:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["at"]))
+            print(f"  {when}  {r['ih']}  {r['seeders']} seeder  {r['name'] or ''}")
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")
@@ -969,6 +1194,11 @@ def main(argv: list[str]) -> int:
     qb = Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass)
     alloc = Allocator(cfg, qb)
     once = bool(argv and argv[0] == "once")
+    if not once:
+        if cfg.alerts and not cfg.federation_publish:
+            log.info("rescue alerts: receiving only; sending needs FEDERATION_PUBLISH=true "
+                     "(alerts are signed with the node's key)")
+        alloc.start_listener()
     logged_in = False
     while not stop["now"]:
         wait = cfg.interval
@@ -993,8 +1223,19 @@ def main(argv: list[str]) -> int:
         if once:
             return 1
         deadline = time.time() + wait
+        early, ticks = False, 0
         while not stop["now"] and time.time() < deadline:
             time.sleep(1)
+            ticks += 1
+            # rescue alerts arrive in real time; one about a work this node could
+            # add starts the next cycle early, at most every ALERT_MIN_CYCLE_SECONDS
+            if alloc.listener is not None and ticks % 5 == 0:
+                early = alloc.poll_alerts() > 0 or early
+            if early and time.time() - alloc.last_cycle_at >= cfg.alert_min_cycle:
+                log.info("rescue alert: starting the next cycle early")
+                break
+    if alloc.listener is not None:
+        alloc.listener.stop()
     alloc.db.close()
     return 0
 

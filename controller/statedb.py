@@ -74,7 +74,10 @@ CREATE TABLE IF NOT EXISTS peers (
     last_ok_at   REAL,
     last_try_at  REAL,
     error        TEXT,
-    fails        INTEGER DEFAULT 0    -- failed reads in a row (for the back-off)
+    fails        INTEGER DEFAULT 0,   -- failed reads in a row (for the back-off)
+    depth        INTEGER,             -- 1 = from peers.txt, 2 = a friend of a friend, ...
+    via          TEXT,                -- for found peers: the name of the peer that listed it
+    gossip       TEXT                 -- JSON list of the addresses its manifest shares
 );
 CREATE TABLE IF NOT EXISTS peer_items (
     address  TEXT NOT NULL,
@@ -88,7 +91,43 @@ CREATE TABLE IF NOT EXISTS peer_items (
     PRIMARY KEY (address, key)
 );
 CREATE INDEX IF NOT EXISTS peer_items_ih ON peer_items(ih);
+-- what each torrent holds, by content: the same file in two torrents (or a
+-- seed kit with the same IPFS CID) shares a key, so it is fetched only once
+CREATE TABLE IF NOT EXISTS content (
+    key       TEXT NOT NULL,          -- btmh:<v2 infohash>, v2file:<pieces root>,
+                                      -- v1file:<sha1>, cid:<IPFS CID>
+    infohash  TEXT NOT NULL,          -- v1 infohash of the torrent that holds it
+    size      INTEGER,                -- the file's bytes (0 for btmh and cid)
+    PRIMARY KEY (key, infohash)
+);
+CREATE INDEX IF NOT EXISTS content_ih ON content(infohash);
+-- rescue alerts from other nodes (alerts.py): one row per work and sender
+CREATE TABLE IF NOT EXISTS alerts (
+    ih           TEXT NOT NULL,
+    address      TEXT NOT NULL,       -- the sender's IPNS address
+    ih2          TEXT,
+    size         INTEGER,
+    kind         TEXT,
+    seeders      INTEGER,
+    held         INTEGER,             -- the sender has the whole work
+    sent_at      REAL,                -- the alert's own time
+    received_at  REAL NOT NULL,
+    PRIMARY KEY (ih, address)
+);
+CREATE TABLE IF NOT EXISTS alerts_sent (
+    ih       TEXT PRIMARY KEY,
+    at       REAL NOT NULL,
+    seeders  INTEGER
+);
 """
+
+# columns added after a table was first made: (table, column, type)
+MIGRATIONS = (
+    ("peers", "fails", "INTEGER DEFAULT 0"),
+    ("peers", "depth", "INTEGER"),
+    ("peers", "via", "TEXT"),
+    ("peers", "gossip", "TEXT"),
+)
 
 # statuses of torrents that are (or should be) inside qBittorrent
 IN_CLIENT = ("added", "downloading", "seeding", "stopped", "error")
@@ -114,7 +153,7 @@ class StateDB:
     def _add_missing_columns(self) -> None:
         """Columns added after a database was first made (CREATE TABLE IF NOT
         EXISTS leaves an existing table as it was)."""
-        for table, col, decl in (("peers", "fails", "INTEGER DEFAULT 0"),):
+        for table, col, decl in MIGRATIONS:
             have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in have:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
@@ -261,7 +300,7 @@ class StateDB:
         """Items listed by `mirror` peers read at or after `since`, with the
         peer's name and, for seed kits, the kit's name. Fewest peers first."""
         rows = self.db.execute(
-            "SELECT i.ih, i.ih2, i.size, i.kind, p.name peer, p.kits, "
+            "SELECT i.ih, i.ih2, i.size, i.kind, i.cid, p.name peer, p.kits, "
             "(SELECT COUNT(DISTINCT address) FROM peer_items j WHERE j.ih = i.ih) n "
             "FROM peer_items i JOIN peers p USING(address) "
             "WHERE p.trust='mirror' AND p.last_ok_at >= ? AND i.ih IS NOT NULL "
@@ -278,6 +317,12 @@ class StateDB:
             out.append(d)
         return out
 
+    def mirror_holds(self, ih: str) -> bool:
+        """Whether a `mirror` peer lists this infohash."""
+        return self.db.execute(
+            "SELECT 1 FROM peer_items i JOIN peers p USING(address) "
+            "WHERE p.trust='mirror' AND i.ih=? LIMIT 1", (ih,)).fetchone() is not None
+
     def peer_kit(self, ih: str) -> dict | None:
         """The seed kit entry a peer published for this infohash, if any."""
         for r in self.db.execute("SELECT kits FROM peers WHERE kits IS NOT NULL"):
@@ -292,11 +337,93 @@ class StateDB:
              f"AND status IN ({','.join('?' * len(IN_CLIENT))})")
         return self.db.execute(q, IN_CLIENT).fetchone()[0]
 
+    def shareable_peers(self, addresses: set[str], since: float) -> list[str]:
+        """Of the given addresses (from peers.txt, minus `private` ones), those
+        read at or after `since`: the peers this node may advertise."""
+        return sorted(r["address"] for r in self.db.execute(
+            "SELECT address FROM peers WHERE last_ok_at >= ?", (since,))
+            if r["address"] in addresses)
+
     def peer_overlap(self, address: str) -> int:
         """How many of a peer's items this node holds too (in the client)."""
         q = ("SELECT COUNT(*) FROM peer_items p JOIN torrents t ON t.infohash = p.ih "
              f"WHERE p.address=? AND t.status IN ({','.join('?' * len(IN_CLIENT))})")
         return self.db.execute(q, (address, *IN_CLIENT)).fetchone()[0]
+
+    # ------------------------------------------------------------ content
+    def set_content(self, infohash: str, keys: list[tuple[str, int]]) -> None:
+        """Record what a torrent holds: [(key, size)]. Replaces its earlier keys."""
+        ih = infohash.lower()
+        with self.tx():
+            self.db.execute("DELETE FROM content WHERE infohash=?", (ih,))
+            self.db.executemany("INSERT OR IGNORE INTO content(key, infohash, size) VALUES(?,?,?)",
+                                [(k, ih, size) for k, size in keys])
+
+    def add_content(self, infohash: str, key: str, size: int = 0) -> None:
+        self.db.execute("INSERT OR IGNORE INTO content(key, infohash, size) VALUES(?,?,?)",
+                        (key, infohash.lower(), size))
+
+    def content_keys(self, infohash: str) -> list[tuple[str, int]]:
+        return [(r["key"], r["size"]) for r in self.db.execute(
+            "SELECT key, size FROM content WHERE infohash=? ORDER BY key", (infohash.lower(),))]
+
+    def has_content(self, infohash: str) -> bool:
+        return self.db.execute("SELECT 1 FROM content WHERE infohash=? LIMIT 1",
+                               (infohash.lower(),)).fetchone() is not None
+
+    def holders(self, key: str, exclude: str | None = None) -> list[str]:
+        """Infohashes of torrents in qBittorrent (or just added) that hold this key."""
+        q = ("SELECT c.infohash FROM content c JOIN torrents t ON t.infohash = c.infohash "
+             f"WHERE c.key=? AND t.status IN ({','.join('?' * len(IN_CLIENT))}) "
+             "AND c.infohash != ? ORDER BY c.infohash")
+        return [r[0] for r in self.db.execute(q, (key, *IN_CLIENT, (exclude or "").lower()))]
+
+    # ------------------------------------------------------------ rescue alerts
+    def record_alert(self, a: dict, received_at: float) -> bool:
+        """Store an alert; returns True when it is new or newer than the one kept."""
+        old = self.db.execute("SELECT sent_at FROM alerts WHERE ih=? AND address=?",
+                              (a["ih"], a["address"])).fetchone()
+        if old and old["sent_at"] is not None and old["sent_at"] >= a["sent_at"]:
+            return False
+        self.db.execute(
+            "INSERT INTO alerts(ih, address, ih2, size, kind, seeders, held, sent_at, received_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(ih, address) DO UPDATE SET ih2=excluded.ih2, "
+            "size=excluded.size, kind=excluded.kind, seeders=excluded.seeders, held=excluded.held, "
+            "sent_at=excluded.sent_at, received_at=excluded.received_at",
+            (a["ih"], a["address"], a.get("ih2"), a.get("size"), a.get("kind"), a.get("seeders"),
+             int(bool(a.get("held"))), a["sent_at"], received_at))
+        return True
+
+    def alerts_from(self, address: str, since: float) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM alerts WHERE address=? AND received_at >= ?",
+                               (address, since)).fetchone()[0]
+
+    def rescue_wanted(self, since: float) -> dict[str, int]:
+        """{v1 infohash: how many nodes asked for it} for alerts received at or
+        after `since` from peers this node still reads."""
+        rows = self.db.execute(
+            "SELECT a.ih, COUNT(DISTINCT a.address) n FROM alerts a JOIN peers p USING(address) "
+            "WHERE a.received_at >= ? GROUP BY a.ih", (since,))
+        return {r["ih"]: r["n"] for r in rows}
+
+    def alerts(self, since: float) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT a.*, p.name peer, t.name, t.status FROM alerts a LEFT JOIN peers p USING(address) "
+            "LEFT JOIN torrents t ON t.infohash = a.ih WHERE a.received_at >= ? "
+            "ORDER BY a.received_at DESC", (since,))
+        return [dict(r) for r in rows]
+
+    def forget_alerts_before(self, before: float) -> None:
+        self.db.execute("DELETE FROM alerts WHERE received_at < ?", (before,))
+
+    def alert_sent_at(self, ih: str) -> float | None:
+        row = self.db.execute("SELECT at FROM alerts_sent WHERE ih=?", (ih,)).fetchone()
+        return row["at"] if row else None
+
+    def mark_alert_sent(self, ih: str, seeders: int | None) -> None:
+        self.db.execute("INSERT INTO alerts_sent(ih, at, seeders) VALUES(?,?,?) ON CONFLICT(ih) "
+                        "DO UPDATE SET at=excluded.at, seeders=excluded.seeders",
+                        (ih, self.now(), seeders))
 
     # ------------------------------------------------------------ events / kv
     def event(self, infohash: str | None, event: str, detail: str = "") -> None:

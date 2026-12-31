@@ -76,6 +76,16 @@ class Qbit:
         if r.text.strip() == "Fails.":
             raise QbitError("qBittorrent refused the torrent")
 
+    def export(self, infohash: str) -> bytes:
+        """The .torrent file of a torrent qBittorrent holds (Web API 2.8.14+,
+        qBittorrent 4.5+); only once its metadata is in."""
+        try:
+            return self._call("GET", "torrents/export", params={"hash": infohash}).content
+        except QbitError as exc:
+            if "HTTP 405" not in str(exc):
+                raise
+            return self._call("POST", "torrents/export", data={"hash": infohash}).content
+
     def _state_call(self, new: str, old: str, hashes: list[str]) -> None:
         """qBittorrent 5 renamed pause/resume to stop/start; try the new name first."""
         data = {"hashes": "|".join(hashes)}

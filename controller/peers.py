@@ -31,10 +31,25 @@ Limits, so a broken or hostile node can't flood this one:
 - all peers' lists together hold at most PEER_MAX_TOTAL_ITEMS (200,000)
   entries; a list that would go over is refused and the last good one kept.
 
-This stage only reads and records. Nothing a peer lists is ever downloaded
-here. The trust column is stored for the next stages: `coverage` (the
-default) will only change the order in which this node adds works from its
-own feeds.txt; `mirror` will also allow capped imports from that node.
+Reading only reads and records. The trust column decides what a peer's list
+may do here: `coverage` (the default) only changes the order in which this
+node adds works from its own feeds.txt; `mirror` also allows capped imports
+from that node (see app.py). A third word, `private`, keeps a peer out of the
+list this node shares with others (see "Friends of friends" below).
+
+Friends of friends (both off by default)
+    FEDERATION_GOSSIP_SHARE=true   this node's manifest also lists the
+        addresses of the peers in its peers.txt that it read lately (never
+        names, never peers marked `private`, never peers it only found).
+    FEDERATION_GOSSIP=true         this node also reads the peers that its
+        peers share, up to FEDERATION_GOSSIP_DEPTH hops past peers.txt (1 =
+        friends of friends; at most 3), FEDERATION_GOSSIP_MAX_PEERS in all and
+        FEDERATION_GOSSIP_PER_PEER from any one peer. A peer found this way is
+        always `coverage`: it only changes the order of this node's own feeds
+        and can never make this node download anything. It is read under the
+        same limits as a listed peer (size, PEER_READS_PER_CYCLE, back-off,
+        PEER_MAX_TOTAL_ITEMS), after the listed ones. Peers that nobody shares
+        any more are forgotten on the next cycle.
 
     docker exec alexandria-controller python app.py peers    shows them
 """
@@ -52,6 +67,7 @@ from kubo import Kubo, KuboError
 log = logging.getLogger("alexandria.peers")
 
 TRUSTS = ("coverage", "mirror")
+FLAGS = ("private",)
 KINDS = ("kiwix", "ia", "kit", "torrent")
 MAX_PEERS = 100
 MAX_ITEMS = 50_000
@@ -60,7 +76,9 @@ MAX_SIZE = 2 ** 50                     # 1 PiB: no single torrent is bigger
 MAX_BAD = 10                           # malformed entries skipped before refusing...
 MAX_BAD_SHARE = 0.01                   # ...or this share of them, whichever is more
 MAX_BACKOFF = 86400                    # a failing peer is tried at least once a day
-TOP_FIELDS = {"schema", "node", "updated", "items", "kits"}
+TOP_FIELDS = {"schema", "node", "updated", "items", "kits", "peers"}   # peers: optional
+MAX_SHARED_PEERS = 100                 # addresses a manifest may share
+MAX_GOSSIP_DEPTH = 3
 ITEM_FIELDS = {"ih", "ih2", "size", "kind", "keep", "cid"}
 KIT_FIELDS = {"kit", "magnet", "cid", "manifest_sha256"}
 
@@ -81,6 +99,34 @@ class Peer:
     name: str
     address: str
     trust: str = "coverage"
+    private: bool = False          # never shared with other nodes (FEDERATION_GOSSIP_SHARE)
+    depth: int = 1                 # 1 = from peers.txt; 2 = found through one of them, ...
+    via: str | None = None         # for found peers: the name of the peer that shared it
+
+
+@dataclass(frozen=True)
+class Gossip:
+    """Limits for reading the peers that other peers share (FEDERATION_GOSSIP)."""
+    depth: int = 1                 # hops past peers.txt: 1 = friends of friends
+    max_peers: int = 20            # found peers in all
+    per_peer: int = 10             # found peers taken from any one peer's list
+    since: float = 0               # only follow peers read at or after this time
+
+    def __post_init__(self):
+        if not 1 <= self.depth <= MAX_GOSSIP_DEPTH:
+            raise ValueError(f"FEDERATION_GOSSIP_DEPTH must be 1 to {MAX_GOSSIP_DEPTH}")
+        if self.max_peers < 0 or self.per_peer < 0:
+            raise ValueError("FEDERATION_GOSSIP_MAX_PEERS and _PER_PEER can't be negative")
+
+
+def normalize_address(address: str) -> str:
+    for prefix in ("ipns://", "/ipns/"):
+        address = address.removeprefix(prefix)
+    return address.strip("/").lower()
+
+
+def is_address(address) -> bool:
+    return isinstance(address, str) and bool(_ADDRESS.match(address))
 
 
 def read_peers(path: str) -> list[Peer]:
@@ -96,27 +142,27 @@ def read_peers(path: str) -> list[Peer]:
         if not line:
             continue
         parts = line.split()
-        if len(parts) not in (2, 3):
-            log.warning("peers.txt line %d: expected `name address [trust]`, skipped", n)
+        if not 2 <= len(parts) <= 4:
+            log.warning("peers.txt line %d: expected `name address [trust] [private]`, skipped", n)
             continue
-        name, address = parts[0], parts[1]
-        for prefix in ("ipns://", "/ipns/"):
-            address = address.removeprefix(prefix)
-        address = address.strip("/").lower()
-        trust = parts[2].lower() if len(parts) == 3 else "coverage"
+        name, address = parts[0], normalize_address(parts[1])
+        words = [w.lower() for w in parts[2:]]
+        trusts = [w for w in words if w in TRUSTS]
+        unknown = [w for w in words if w not in TRUSTS and w not in FLAGS]
         if not _NAME.match(name):
             log.warning("peers.txt line %d: name %r: use letters, digits, . _ - only", n, name)
             continue
         if not _ADDRESS.match(address):
             log.warning("peers.txt line %d: %s is not an IPNS address (k51...)", n, name)
             continue
-        if trust not in TRUSTS:
-            log.warning("peers.txt line %d: trust must be coverage or mirror, not %r", n, trust)
+        if unknown or len(trusts) > 1 or len(set(words)) != len(words):
+            log.warning("peers.txt line %d: after the address use coverage or mirror, and "
+                        "optionally private, not %r", n, " ".join(parts[2:]))
             continue
         if address in seen:
             continue
         seen.add(address)
-        out.append(Peer(name, address, trust))
+        out.append(Peer(name, address, trusts[0] if trusts else "coverage", "private" in words))
         if len(out) >= MAX_PEERS:
             log.warning("peers.txt: only the first %d peers are read", MAX_PEERS)
             break
@@ -212,10 +258,22 @@ def parse(data: bytes, address: str, now: float) -> dict:
             skipped += 1
             continue
         kits[k["kit"]] = k
-    if skipped > max(MAX_BAD, MAX_BAD_SHARE * (len(raw_items) + len(raw_kits))):
+    raw_peers = m.get("peers", [])
+    if not isinstance(raw_peers, list):
+        raise BadManifest("peers is not a list")
+    if len(raw_peers) > MAX_SHARED_PEERS:
+        raise BadManifest("it shares too many peers")
+    shared = []
+    for raw in raw_peers:
+        a = raw.get("address") if isinstance(raw, dict) and set(raw) == {"address"} else None
+        if not is_address(a) or a == address or a in shared:
+            skipped += 1
+            continue
+        shared.append(a)
+    if skipped > max(MAX_BAD, MAX_BAD_SHARE * (len(raw_items) + len(raw_kits) + len(raw_peers))):
         raise BadManifest(f"{skipped} malformed or repeated entries")
     return {"updated": updated, "items": list(items.values()), "kits": list(kits.values()),
-            "skipped": skipped}
+            "skipped": skipped, "peers": shared}
 
 
 class PeerReader:
@@ -234,30 +292,77 @@ class PeerReader:
             return self.interval
         return min(self.interval * 2 ** min(fails - 1, 16), max(MAX_BACKOFF, self.interval))
 
-    def read_all(self, peers: list[Peer]) -> dict:
+    def read_all(self, peers: list[Peer], gossip: Gossip | None = None) -> dict:
         """Read the peers that are due, at most max_reads of them, longest
-        waiting first; drop peers no longer in peers.txt. Returns
-        {"ok": [...names], "failed": [...], "waiting": [...]}."""
+        waiting first; with `gossip`, then the peers they share (same limits,
+        counted in the same max_reads). Drop peers no longer in peers.txt or
+        shared by anyone. Returns {"ok": [...names], "failed": [...],
+        "waiting": [...], "found": [...]} (found: every peer found this cycle,
+        read or waiting)."""
         own = self.own_address()
         listed = [p for p in peers if p.address != own]
-        self.db.forget_peers_except({p.address for p in listed})
         now = self.now()
-        due, result = [], {"ok": [], "failed": [], "waiting": []}
-        for p in listed:
+        result = {"ok": [], "failed": [], "waiting": [], "found": []}
+        reads = self._read_due(listed, now, result, 0)
+        keep = {p.address for p in listed}
+        if gossip is not None:
+            for p in self.discover(listed, gossip, own):
+                keep.add(p.address)
+                result["found"].append(p.name)
+                reads = self._read_due([p], now, result, reads)
+        self.db.forget_peers_except(keep)
+        return result
+
+    def _read_due(self, batch: list[Peer], now: float, result: dict, reads: int) -> int:
+        due = []
+        for p in batch:
             row = self.db.get_peer(p.address)
             last = (row or {}).get("last_try_at")
             if last is not None and now - last < self.wait(row):
                 result["waiting"].append(p.name)
+                if row and (row.get("depth") != p.depth or row.get("via") != p.via):
+                    self.db.upsert_peer(p.address, depth=p.depth, via=p.via)
             else:
                 due.append((last or 0, p))
         due.sort(key=lambda d: d[0])
-        for n, (_, p) in enumerate(due):
-            if n >= self.max_reads:
+        for _, p in due:
+            if reads >= self.max_reads:
                 result["waiting"].append(p.name)
                 continue
+            reads += 1
             ok = self.read_one(p)
             result["ok" if ok else "failed"].append(p.name)
-        return result
+        return reads
+
+    def discover(self, listed: list[Peer], g: Gossip, own: str | None):
+        """Yield the peers that `listed` peers share, breadth first, up to
+        g.depth hops past peers.txt. Each found peer is read (by the caller,
+        when due) before the next hop looks at what it shares. Found peers are
+        always `coverage`."""
+        known = {p.address for p in listed} | {own}
+        frontier, found = list(listed), 0
+        for hop in range(1, g.depth + 1):
+            nxt = []
+            for parent in frontier:
+                row = self.db.get_peer(parent.address)
+                if not row or not row["last_ok_at"] or row["last_ok_at"] < g.since:
+                    continue
+                taken = 0
+                for a in json.loads(row.get("gossip") or "[]"):
+                    if found >= g.max_peers:
+                        return
+                    if taken >= g.per_peer:
+                        break
+                    if not is_address(a) or a in known:
+                        continue
+                    known.add(a)
+                    taken += 1
+                    found += 1
+                    p = Peer(f"{parent.name}+{a[-6:]}", a, "coverage", depth=hop + 1,
+                             via=parent.name)
+                    yield p
+                    nxt.append(p)
+            frontier = nxt
 
     def _fail(self, p: Peer, why: str) -> bool:
         row = self.db.get_peer(p.address) or {}
@@ -267,7 +372,8 @@ class PeerReader:
 
     def read_one(self, p: Peer) -> bool:
         now = self.now()
-        self.db.upsert_peer(p.address, name=p.name, trust=p.trust, last_try_at=now)
+        self.db.upsert_peer(p.address, name=p.name, trust=p.trust, last_try_at=now,
+                            depth=p.depth, via=p.via)
         try:
             # one step only: the record signed by this exact key must point at a CID
             path = self.kubo.resolve(p.address, timeout=self.timeout, recursive=False)
@@ -292,7 +398,7 @@ class PeerReader:
         self.db.upsert_peer(p.address, cid=cid, updated=parsed["updated"], last_ok_at=now,
                             error=None, fails=0, items=len(parsed["items"]),
                             bytes=sum(i["size"] for i in parsed["items"]),
-                            kits=json.dumps(parsed["kits"]))
+                            kits=json.dumps(parsed["kits"]), gossip=json.dumps(parsed["peers"]))
         log.info("peer %s: %d item(s), %d seed kit(s)%s", p.name, len(parsed["items"]),
                  len(parsed["kits"]),
                  f", {parsed['skipped']} bad item(s) skipped" if parsed["skipped"] else "")

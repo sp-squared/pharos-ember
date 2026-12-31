@@ -1,11 +1,16 @@
-"""Minimal Kubo (IPFS) RPC API client: only the calls node publishing uses.
+"""Minimal Kubo (IPFS) RPC API client: only the calls node sharing uses.
 
 The controller shares gluetun's network with Kubo, so the API is at
 http://localhost:5001, the same place the seed kit script uses. Every call is
 a POST, as Kubo's RPC API requires.
+
+`sign`, `verify` and the `pubsub_*` calls are experimental in Kubo (checked
+against v0.43.2, the pinned image). PubSub also needs `Pubsub.Enabled` in
+Kubo's config, which ipfs/init.sh sets from FEDERATION_ALERTS.
 """
 from __future__ import annotations
 
+import base64
 import json
 
 import requests
@@ -104,3 +109,50 @@ class Kubo:
         except KuboError as exc:
             if "not pinned" not in str(exc):
                 raise
+
+    # ---- signatures with an IPNS key (experimental in Kubo)
+    def sign(self, data: bytes, key: str) -> str:
+        """Sign bytes with the named key. Kubo prefixes the signed bytes with
+        "libp2p-key signed message:", so a signature can't be reused for an
+        IPNS record. Returns the multibase signature."""
+        out = self._call("key/sign", {"key": key, "ipns-base": "base36"},
+                         files={"data": ("data", data, "application/octet-stream")})
+        return out["Signature"]
+
+    def verify(self, address: str, signature: str, data: bytes) -> bool:
+        """Whether `signature` over `data` was made by the key behind the IPNS
+        name `address` (k51...: ed25519 keys carry their public key, so no
+        key needs to be imported)."""
+        out = self._call("key/verify", {"key": address, "signature": signature,
+                                        "ipns-base": "base36"},
+                         files={"data": ("data", data, "application/octet-stream")})
+        return out.get("SignatureValid") is True
+
+    # ---- PubSub (experimental; needs Pubsub.Enabled in Kubo's config)
+    @staticmethod
+    def topic_arg(topic: str) -> str:
+        """Kubo's RPC API takes PubSub topics multibase encoded: `u` + unpadded base64url."""
+        return "u" + base64.urlsafe_b64encode(topic.encode()).decode().rstrip("=")
+
+    def pubsub_pub(self, topic: str, data: bytes) -> None:
+        self._post("pubsub/pub", {"arg": self.topic_arg(topic)},
+                   files={"data": ("data", data, "application/octet-stream")})
+
+    def pubsub_sub(self, topic: str, read_timeout: float = 300):
+        """Open a subscription. Returns the streaming response: one JSON object
+        per line ({"from", "data", "seqno", "topicIDs"}; data is multibase).
+        The caller closes it."""
+        return self._post("pubsub/sub", {"arg": self.topic_arg(topic)},
+                          timeout=(10, read_timeout), stream=True)
+
+    def pubsub_peers(self, topic: str) -> list[str]:
+        out = self._call("pubsub/peers", {"arg": self.topic_arg(topic)})
+        return out.get("Strings") or []
+
+
+def multibase_decode(value: str) -> bytes:
+    """Decode the multibase strings Kubo's PubSub API returns (base64url, `u`)."""
+    if not isinstance(value, str) or not value.startswith("u"):
+        raise ValueError("not base64url multibase")
+    body = value[1:]
+    return base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
