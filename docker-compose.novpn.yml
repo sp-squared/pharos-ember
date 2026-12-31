@@ -26,3 +26,7 @@ services:
       - "${IPFS_GATEWAY_BIND:-127.0.0.1}:8082:8082"
       - "4001:4001"
       - "4001:4001/udp"
+
+  torznab:
+    environment:
+      - VPN_STATUS_URL=          # no Gluetun: the status page and alerts skip the VPN

@@ -18,6 +18,14 @@ this node (library.py, search_page.py):
     GET /books/<path>                        a finished file (read-only), or a folder listing
     GET /read/<path>.epub[?ch=N]             an EPUB on this node, read in the browser
     GET /epub/<path>.epub/<member>           one file from inside that EPUB (epub_reader.py)
+
+The search also looks inside the Kiwix books (.zim) through the reader
+(kiwix_search.py). And the node's control panel (node_status.py,
+status_page.py, alerts.py):
+
+    GET /status                              VPN, storage, rarest rescued torrents, peers, alerts
+    GET /status.json                         the same, as JSON
+    GET /alerts.rss                          the alerts, as an RSS feed
 """
 from __future__ import annotations
 
@@ -35,9 +43,13 @@ from xml.etree import ElementTree as ET
 
 import requests
 
+import alerts
 import epub_reader
 import importers
+import kiwix_search
+import node_status
 import search_page
+import status_page
 from catalog import CATEGORIES, SUBCATS, Catalog
 from library import Library
 from torrents import magnet_link, webseed_torrent
@@ -78,6 +90,13 @@ class Settings:
         self.library_scan_seconds = env_int("LIBRARY_SCAN_SECONDS", 300)
         self.reader_url = os.environ.get("READER_URL", "").rstrip("/")
         self.ipfs_gateway_url = os.environ.get("IPFS_GATEWAY_URL", "").rstrip("/")
+        # control panel: the controller's status file (its volume, read-only),
+        # Gluetun's control server and the Kiwix reader, all on the Compose
+        # network; empty turns that part off
+        self.status_file = os.environ.get("STATUS_FILE", "/controller/node-status.json")
+        self.vpn_status_url = os.environ.get("VPN_STATUS_URL", "http://gluetun:8000").strip()
+        self.kiwix_internal_url = os.environ.get("KIWIX_INTERNAL_URL", "http://kiwix-reader:8080").strip()
+        self.alerts = alerts.AlertSettings.from_env()
 
 
 # ------------------------------------------------------------------ dates
@@ -192,9 +211,18 @@ class Node:
         self.http = http or importers.session()
         self.library = Library(settings.library_dir, self.catalog, settings.library_scan_seconds)
         self.epubs = epub_reader.Cache()
+        self.vpn = node_status.VpnCheck(settings.vpn_status_url)
+        self.kiwix = kiwix_search.KiwixSearch(settings.kiwix_internal_url)
+        self.monitor = alerts.Monitor(
+            settings.alerts, os.path.join(settings.data_dir, "alerts.json"),
+            vpn=lambda: self.vpn.check(fresh=True), snapshot=self.snapshot,
+            disk=lambda: node_status.disk_usage(settings.library_dir))
         self.status: dict[str, dict] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+
+    def snapshot(self) -> dict | None:
+        return node_status.read_snapshot(self.settings.status_file)
 
     # ---------------------------------------------------- catalog refresh
     def refresh_once(self) -> None:
@@ -335,6 +363,14 @@ def make_handler(node: Node):
                     return self._download(urllib.parse.unquote(path[4:]), params)
                 if path in ("/", "/search"):
                     return self._search(params)
+                if path == "/status":
+                    return self._status()
+                if path == "/status.json":
+                    return self._status_json()
+                if path == "/alerts.rss":
+                    return self._send(200, status_page.alerts_rss(node.monitor.history(), self._base()),
+                                      "application/rss+xml; charset=utf-8",
+                                      {"X-Content-Type-Options": "nosniff"})
                 if path == "/books" or path.startswith("/books/"):
                     return self._book(urllib.parse.unquote(parts.path[len("/books"):]), params)
                 if path.startswith("/read/"):
@@ -373,14 +409,39 @@ def make_handler(node: Node):
                 catalog_part = node.catalog.search(
                     q=q, cats=search_page.FILTER_CATS[cat], limit=size,
                     offset=(page - 1) * size if where == "catalog" else 0, with_total=True)
+            kiwix_part = None
+            if q and where in ("all", "node") and node.kiwix.enabled:
+                kiwix_part = node.kiwix.search(q)
             stats = {"books": lib.count, "catalog": node.catalog.count(),
                      "scanned_at": lib.scanned_at, "library_error": lib.error,
                      "scan_minutes": max(1, round(settings.library_scan_seconds / 60)),
                      "api_url": self._base() + "/api"}
             body = search_page.render(q=q, where=where, cat=cat, page=page, node=node_part,
                                       catalog=catalog_part, links=self._links(), stats=stats,
-                                      path_for=lib.entry_for)
+                                      path_for=lib.entry_for, kiwix=kiwix_part)
             return self._send(200, body, "text/html; charset=utf-8", PAGE_HEADERS)
+
+        # ---------------------------------------------------- control panel
+        def _status(self):
+            snap = node.snapshot()
+            body = status_page.render(
+                snap=snap, snap_age=None if snap is None else time.time() - snap.get("updated", 0),
+                vpn=node.vpn.check(), live_disk=node_status.disk_usage(settings.library_dir),
+                history=node.monitor.history(), channels=settings.alerts.channels(),
+                events=settings.alerts.events)
+            return self._send(200, body, "text/html; charset=utf-8", PAGE_HEADERS)
+
+        def _status_json(self):
+            import json
+            disk = node_status.disk_usage(settings.library_dir)
+            body = json.dumps({
+                "vpn": node.vpn.check(), "node": node.snapshot(),
+                "disk": {"free": disk[0], "total": disk[1]} if disk else None,
+                "alerts": {"channels": settings.alerts.channels(),
+                           "events": list(settings.alerts.events),
+                           "recent": node.monitor.history(20)},
+            }).encode()
+            return self._send(200, body, "application/json", {"X-Content-Type-Options": "nosniff"})
 
         def _book(self, rel: str, params):
             full = node.library.resolve(rel)
@@ -567,6 +628,10 @@ def main():
     node = Node(settings)
     threading.Thread(target=node.refresh_forever, daemon=True, name="refresh").start()
     threading.Thread(target=node.library.scan_forever, daemon=True, name="library").start()
+    threading.Thread(target=node.monitor.run_forever, daemon=True, name="alerts").start()
+    channels = settings.alerts.channels()
+    log.info("alerts: %s", f"sent to {', '.join(channels)}" if channels
+             else "kept on this node only (no ALERT_* URL set)")
     server = ThreadingHTTPServer(("0.0.0.0", settings.port), make_handler(node))
     log.info("listening on :%d with %d catalog items", settings.port, node.catalog.count())
     server.serve_forever()
