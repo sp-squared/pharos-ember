@@ -73,7 +73,7 @@ pharos-ember/
 | `archive-controller` | Every hour: reads `feeds.txt`, asks trackers how many seeders each torrent has, adds the rarest ones until `MAX_STORAGE_GB` is used, and keeps a Kiwix `library.xml` of finished books. Only touches torrents in its own `archive-seed` category. | through `gluetun` |
 | `ipfs` | Kubo (IPFS). Pins the seed kits so each book also has a permanent content address (CID), served at http://localhost:8082/ipfs/&lt;cid&gt; and by any IPFS gateway. WebUI at http://localhost:5001/webui. See `ipfs/README.md`. | through `gluetun` |
 | `kiwix-reader` | Serves the finished `.zim` books at http://localhost:8081 and restarts kiwix-serve within a minute when books are added or removed (`kiwix/reader.sh`). | normal |
-| `torznab` | The search page at http://localhost:9090, over the catalog and the books already on this node, and a Torznab indexer at http://localhost:9090/api for Prowlarr. The catalog is built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN; it reads the library folder read-only. | normal |
+| `torznab` | The search page at http://localhost:9090, over the catalog, the books already on this node and the text inside its Kiwix books; the status page at http://localhost:9090/status and the alerts; and a Torznab indexer at http://localhost:9090/api for Prowlarr. The catalog is built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN; it reads the library folder read-only. | normal |
 
 Why the reader runs a script and not `kiwix-serve *.zim`: kiwix-serve reads
 its list of books once at start, so new books never appeared without a
@@ -451,6 +451,12 @@ searches two things:
   time with a contents page; **Read in Kiwix** opens a ZIM in the Kiwix
   reader; **Open** shows any other file or folder; **Download** saves it.
   New books show up within `LIBRARY_SCAN_SECONDS` (5 minutes).
+- **Inside the Kiwix books:** with words in the box, the articles inside
+  every ZIM in the reader that match, a few per book, each linking straight
+  to the article in the Kiwix reader. The search page asks the reader over
+  the Compose network (`KIWIX_INTERNAL_URL`); each book is searched on its
+  own, because kiwix-serve only searches several books at once when they
+  share a language. With more than 8 ZIMs it searches the first 8.
 - **In the catalog:** everything the indexer knows (about 100,000 items),
   filtered by kind: books, audiobooks, Kiwix libraries, films, Internet
   Archive, datasets. Items already on this node are marked **On this node**.
@@ -460,6 +466,75 @@ torrents can't run scripts on it. An EPUB's pages open in a sandboxed frame:
 no scripts, no forms, and nothing loaded from other sites. It is on
 127.0.0.1 like the rest; with `TORZNAB_BIND=0.0.0.0` your LAN can use it too (then also set `READER_BIND`
 and `IPFS_GATEWAY_BIND` so its Kiwix and IPFS links work there).
+
+## Status page and alerts
+
+http://localhost:9090/status (and http://pharos-ember:9090/status over
+Tailscale) shows the node on one page, with no scripts. It reloads every
+minute.
+
+- **VPN tunnel:** whether Gluetun's tunnel is up, its exit address and city,
+  and the forwarded port. Asked live from Gluetun's control server.
+- **Storage:** what is allocated out of `MAX_STORAGE_GB`, free space on the
+  drive, and the totals by source (Kiwix, Internet Archive, seed kits, ...)
+  and by status.
+- **Rarest torrents rescued:** the finished torrents whose swarm had the
+  fewest seeders when the node picked them up, with how many it has now and
+  how many peers are connected to each.
+- **Peers:** BitTorrent peers connected right now across the node's torrents,
+  and the other Pharos Ember nodes in `peers.txt` with when each was last read.
+- **Alerts:** the latest alerts, and where they are sent.
+
+`/status.json` has the same as JSON, and `/alerts.rss` is an RSS feed of the
+alerts, which a feed reader on your tailnet can follow without anything being
+sent anywhere.
+
+Where it comes from: at the end of each cycle the controller writes
+`node-status.json` into its own volume, which the search service reads
+read-only; storage, rescues and peers are as of that cycle (the page says
+how long ago). The VPN line asks Gluetun each time. Gluetun's control server
+(port 8000) is never published; `gluetun/control-server.toml` opens only its
+three read-only status routes to the containers on the node's Compose
+network, and every other route, including stopping the VPN, stays closed.
+(Without that file, Gluetun 3.41 leaves several routes open with no key,
+including the one that stops the VPN.) After pulling this change run
+`docker compose up -d` so Gluetun picks up the file.
+
+### Alerts
+
+Three things raise an alert, each once (and again after `ALERT_REPEAT_HOURS`
+while it still holds):
+
+- **rescue:** a torrent finished downloading here that had at most
+  `ALERT_RESCUE_SEEDERS` (1) seeders when the node picked it up;
+- **disk:** the drive has less than `ALERT_DISK_FREE_GB` free (default twice
+  `MIN_FREE_GB`), the controller stopped downloads at `DISK_FLOOR_GB`, or
+  `ALERT_QUOTA_PERCENT` (95) of `MAX_STORAGE_GB` is allocated;
+- **vpn:** Gluetun says the tunnel is down, or doesn't answer, on
+  `ALERT_VPN_CHECKS` (3) checks in a row, one a minute; a second alert says
+  when it is back.
+
+Every alert shows on the status page and in `/alerts.rss`. **Nothing is sent
+anywhere unless you set a URL** in `.env`, and each one you set gets every
+alert:
+
+```
+ALERT_NTFY_URL=https://ntfy.sh/<long-random-topic>   # or your own ntfy server
+ALERT_NTFY_TOKEN=                                     # for a protected topic
+ALERT_GOTIFY_URL=http://192.168.1.20:8070             # with ALERT_GOTIFY_TOKEN (an app token)
+ALERT_MATRIX_HOMESERVER=https://matrix.org            # with ALERT_MATRIX_ROOM (!id:server)
+ALERT_MATRIX_TOKEN=                                   # and that account's access token
+ALERT_WEBHOOK_URL=https://...                         # JSON POST; works with Slack, Discord, Mattermost
+```
+
+Then `docker compose up -d torznab`. The search service's log says where
+alerts go (`docker logs alexandria-torznab | Select-String alerts`). Two
+things to know before you turn one on: the search service is off the VPN,
+so alerts go out over your own connection (the torrent side never sends
+anything); and a rescue alert names the torrent, so on ntfy.sh anyone who
+guesses the topic sees what the node seeds. Use a long random topic, a
+token, or your own server. A failed send is shown on the status page with
+its reason, never its URL.
 
 ## Bandwidth limits
 
@@ -508,7 +583,7 @@ Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
 | 8081 | Kiwix reader (your ZIM books) | `READER_BIND` |
 | 8082 | IPFS gateway (Kubo) | `IPFS_GATEWAY_BIND` |
 | 5001 | Kubo API and WebUI, always local only | none |
-| 9090 | Search page and EPUB reader, and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
+| 9090 | Search page and EPUB reader, status page (`/status`), and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
 | `TORRENT_PORT` (6881) | BitTorrent, only without the VPN; behind Gluetun peers come in on the VPN's forwarded port | `TORRENT_PORT` |
 
 Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
@@ -739,7 +814,7 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `SWARM_CHECK_HOURS` | 24 | how often each torrent's trackers are read for it |
 | `OVER_QUOTA_ACTION` | stop | over the quota: `stop` unfinished torrents, `remove` them (and well-seeded finished ones), or `none` |
 | `TORZNAB_API_KEY` | | key Prowlarr uses for the indexer (required) |
-| `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine (opens the search page to your LAN too) |
+| `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine (opens the search and status pages to your LAN too) |
 | `QBIT_USER`, `QBIT_PASS` | admin, (required) | qBittorrent's WebUI login, set when qBittorrent starts; 6+ characters |
 | `QBIT_DOWNLOAD_LIMIT`, `QBIT_UPLOAD_LIMIT` | 0 | speed limits; 0 = none (see Bandwidth limits) |
 | `QBIT_ALT_DOWNLOAD_LIMIT`, `QBIT_ALT_UPLOAD_LIMIT` | 0 | slower limits for busy hours |
@@ -750,6 +825,9 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `TORRENT_PORT` | 6881 | BitTorrent port |
 | `WEBUI_BIND`, `READER_BIND` | 127.0.0.1 | set to 0.0.0.0 to open the WebUI or reader to your LAN |
 | `IPFS_GATEWAY_BIND` | 127.0.0.1 | same for the IPFS gateway (Kubo's API always stays on 127.0.0.1) |
+| `ALERT_NTFY_URL`, `ALERT_GOTIFY_URL`, `ALERT_MATRIX_*`, `ALERT_WEBHOOK_URL` | empty | where alerts are sent; empty = nowhere (see Status page and alerts) |
+| `ALERT_EVENTS` | rescue,disk,vpn | which alerts to raise |
+| `ALERT_RESCUE_SEEDERS`, `ALERT_DISK_FREE_GB`, `ALERT_QUOTA_PERCENT`, `ALERT_VPN_CHECKS`, `ALERT_REPEAT_HOURS` | 1, 2 × `MIN_FREE_GB`, 95, 3, 24 | when each alert fires and repeats |
 | `IPFS_MAX_MEMORY`, `IPFS_GOMEMLIMIT` | 512MB, 900MiB | Kubo's memory for peer connections, and its overall soft limit (the container has 1 GB) |
 
 The controller also sets qBittorrent's archival options at start

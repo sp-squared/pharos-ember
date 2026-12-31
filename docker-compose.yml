@@ -6,6 +6,7 @@
 #   qBittorrent WebUI  http://localhost:8080   (published by gluetun)
 #   Kiwix reader       http://localhost:8081   (.zim books only)
 #   Search page        http://localhost:9090   (catalog + books on this node; reads EPUBs)
+#   Status page        http://localhost:9090/status   (VPN, storage, rescued torrents, peers, alerts)
 #   Torznab indexer    http://localhost:9090/api   (add to Prowlarr, see torznab/README.md)
 #   IPFS WebUI         http://localhost:5001/webui   (Kubo, published by gluetun)
 #   IPFS gateway       http://localhost:8082/ipfs/<cid>
@@ -38,6 +39,11 @@ services:
       - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
       - VPN_INTERFACE=tun0                         # the controller's VPN guard and port-sync check this name
       - TZ=${TZ:-America/Los_Angeles}
+      # control server (port 8000, not published): only the read-only status
+      # routes in this file are open, for the status page and VPN alert
+      - HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH=/gluetun-auth/config.toml
+    volumes:
+      - ./gluetun/control-server.toml:/gluetun-auth/config.toml:ro
     # Every container on gluetun's network shares these ports, so they are
     # published here and nowhere else.
     ports:
@@ -250,8 +256,30 @@ services:
       - LIBRARY_SCAN_SECONDS=${LIBRARY_SCAN_SECONDS:-300}
       - READER_URL=${READER_URL:-}
       - IPFS_GATEWAY_URL=${IPFS_GATEWAY_URL:-}
+      # status page at /status: the controller's node-status.json, Gluetun's
+      # control server and the reader's search, all on this Compose network
+      - STATUS_FILE=/controller/node-status.json
+      - VPN_STATUS_URL=http://gluetun:8000
+      - KIWIX_INTERNAL_URL=http://kiwix-reader:8080
+      # alerts: kept on the node and in /alerts.rss; sent out only to the
+      # URLs you set (README: Status page and alerts). Off by default.
+      - ALERT_NTFY_URL=${ALERT_NTFY_URL:-}
+      - ALERT_NTFY_TOKEN=${ALERT_NTFY_TOKEN:-}
+      - ALERT_GOTIFY_URL=${ALERT_GOTIFY_URL:-}
+      - ALERT_GOTIFY_TOKEN=${ALERT_GOTIFY_TOKEN:-}
+      - ALERT_MATRIX_HOMESERVER=${ALERT_MATRIX_HOMESERVER:-}
+      - ALERT_MATRIX_ROOM=${ALERT_MATRIX_ROOM:-}
+      - ALERT_MATRIX_TOKEN=${ALERT_MATRIX_TOKEN:-}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - ALERT_EVENTS=${ALERT_EVENTS:-rescue,disk,vpn}
+      - ALERT_RESCUE_SEEDERS=${ALERT_RESCUE_SEEDERS:-1}
+      - ALERT_DISK_FREE_GB=${ALERT_DISK_FREE_GB:-}
+      - ALERT_QUOTA_PERCENT=${ALERT_QUOTA_PERCENT:-95}
+      - ALERT_VPN_CHECKS=${ALERT_VPN_CHECKS:-3}
+      - ALERT_REPEAT_HOURS=${ALERT_REPEAT_HOURS:-24}
     volumes:
       - torznab-data:/data                         # SQLite catalog; see archive-controller
+      - controller-data:/controller:ro             # node-status.json for the status page
       - ./torznab/sources.txt:/config/sources.txt:ro
       - ${DATA_DIR}/library:/library:ro            # the search page reads finished books, never writes
     ports:

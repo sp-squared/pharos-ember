@@ -210,9 +210,46 @@ def pager(q, where, cat, page, total) -> str:
     return f'<div class="pager">{"".join(parts)}</div>'
 
 
+def kiwix_section(kiwix: dict, links: Links) -> str:
+    """Articles inside the Kiwix books that match, grouped by book, each
+    linking straight to the article in the reader."""
+    from kiwix_search import reader_link
+    groups = kiwix.get("groups") or []
+    total = sum(g["total"] for g in groups)
+    out = [f'<h2>Inside the Kiwix books <span class="n">{total:,}</span></h2>']
+    if kiwix.get("error"):
+        out.append(f'<p class="empty">{esc(kiwix["error"])}</p>')
+        return "".join(out)
+    if not groups:
+        out.append('<p class="empty">' + ("No article in the Kiwix books matches."
+                                          if kiwix.get("books") else
+                                          "No Kiwix books in the reader yet.") + "</p>")
+        return "".join(out)
+    items = []
+    for g in groups:
+        book = g["book"]
+        book_url = reader_link(links.reader, book.get("path", ""))
+        for it in g["items"]:
+            href = reader_link(links.reader, it["path"])
+            snippet = f'<div class="ed">{esc(it["snippet"])}…</div>' if it["snippet"] else ""
+            items.append(f'<li><span class="t">{link(href, it["title"])}</span>{snippet}'
+                         f'<div class=meta>{esc(book.get("title") or it["book_title"] or book.get("name"))}'
+                         f'</div><div class=acts>{link(href, "Read in Kiwix")}</div></li>')
+        if g["total"] > len(g["items"]) and book_url:
+            more = (f"{links.reader}/search?" + urllib.parse.urlencode(
+                {"books.id": book["id"], "pattern": kiwix.get("q", "")}))
+            label = f"All {g['total']:,} results in {book.get('title') or 'this book'} →"
+            items.append(f'<li class="meta">{link(more, label)}</li>')
+    out.append("<ol>" + "".join(items) + "</ol>")
+    if kiwix.get("of", 0) > kiwix.get("books", 0):
+        out.append(f'<p class="meta">Searched the first {kiwix["books"]} of {kiwix["of"]} Kiwix books.</p>')
+    return "".join(out)
+
+
 def render(*, q: str, where: str, cat: str, page: int, node, catalog, links: Links,
-           stats: dict, path_for) -> bytes:
-    """node / catalog: (rows, total) or None when that part isn't shown."""
+           stats: dict, path_for, kiwix: dict | None = None) -> bytes:
+    """node / catalog: (rows, total) or None when that part isn't shown;
+    kiwix: kiwix_search.KiwixSearch.search(q), or None."""
     opts = "".join(f'<option value="{esc(k)}"{" selected" if k == cat else ""}>{esc(label)}</option>'
                    for k, label, _ in FILTERS)
     wheres = "".join(f'<option value="{k}"{" selected" if k == where else ""}>{label}</option>'
@@ -222,7 +259,8 @@ def render(*, q: str, where: str, cat: str, page: int, node, catalog, links: Lin
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(q + ' · ' if q else '')}Pharos Ember search</title><style>{CSS}</style></head>
 <body><main><header><h1><a href="/">Pharos Ember</a></h1>
-<span class="sub">{stats['books']:,} on this node · {stats['catalog']:,} in the catalog</span></header>
+<span class="sub">{stats['books']:,} on this node · {stats['catalog']:,} in the catalog ·
+<a href="/status">Status</a></span></header>
 <form action="/search" method="get" role="search">
 <input type="search" name="q" value="{esc(q)}" placeholder="Title, author or subject" autofocus>
 <select name="where" aria-label="Where">{wheres}</select>
@@ -245,6 +283,9 @@ def render(*, q: str, where: str, cat: str, page: int, node, catalog, links: Lin
                 "Nothing on this node matches." if q else
                 stats.get("library_error") or "No finished books yet. They appear here as "
                 "downloads finish.") + "</p>")
+
+    if kiwix is not None:
+        out.append(kiwix_section({**kiwix, "q": q}, links))
 
     if catalog is not None:
         rows, total = catalog

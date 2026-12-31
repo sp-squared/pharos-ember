@@ -67,6 +67,11 @@ manifest.py). With FEDERATION_PUBLISH=true it also publishes that file over
 IPFS under the node's own key, so other nodes can read it (see publish.py),
 and reads the manifests of the nodes listed in peers.txt (see peers.py).
 
+It also writes node-status.json there for the control panel on the search
+page (http://localhost:9090/status): storage, the rarest torrents it rescued,
+connected peers and the other nodes. That file never leaves the machine
+(see status.py).
+
 Beside the loop, the VPN guard (vpnguard.py) checks the tunnel every 15 s and
 stops every torrent while it is down; no cycle runs while it holds them.
 At start the controller refuses an empty, placeholder or well-known default
@@ -94,6 +99,7 @@ import kiwix_library
 import manifest
 import sources
 import peers
+import status
 from kubo import Kubo, KuboError
 from rarepin import RarePinner
 from publish import Publisher
@@ -232,6 +238,10 @@ class Config:
     def manifest_file(self):
         return os.path.join(self.state_dir, manifest.FILE_NAME)
 
+    @property
+    def status_file(self):
+        return os.path.join(self.state_dir, status.FILE_NAME)
+
 
 # ------------------------------------------------------------------ secrets
 # Placeholders and the well-known defaults people forget to change. Compared
@@ -305,7 +315,8 @@ def client_status(t: dict) -> str:
 # ------------------------------------------------------------------ allocator
 class Allocator:
     def __init__(self, cfg: Config, qb: Qbit, http: requests.Session | None = None,
-                 now=time.time, disk_free=None, db: StateDB | None = None, state_free=None):
+                 now=time.time, disk_free=None, db: StateDB | None = None, state_free=None,
+                 disk_usage=None):
         self.cfg, self.qb = cfg, qb
         self.http = http or requests.Session()
         self.http.headers.setdefault("User-Agent", "new-alexandria-allocator/1.1")
@@ -313,6 +324,7 @@ class Allocator:
         self.disk_free = disk_free or (lambda: _disk_free(cfg.downloads))
         # the database's folder is a Docker volume, often on another drive
         self.state_free = state_free or (lambda: _disk_free(cfg.state_dir))
+        self.disk_usage = disk_usage or (lambda: _disk_usage(cfg.downloads))
         self.db = db or StateDB(cfg.db_file, now=now)
         self.configured = False
         self.publisher = Publisher(Kubo(cfg.ipfs_api), self.db, now,
@@ -450,6 +462,7 @@ class Allocator:
         items = kiwix_library.count_items(c.complete_dir)
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
                                     "items": items, **summary})
+        self.write_status()
         log.info("cycle done: %d added, %d pruned%s, %d over quota, %d restarted%s; "
                  "%s of %s allocated; %s",
                  len(summary["added"]), len(summary["pruned"]),
@@ -491,6 +504,23 @@ class Allocator:
             except Exception as exc:
                 log.warning("could not publish the node manifest: %s", exc)
         return m
+
+    def write_status(self) -> dict | None:
+        """Write node-status.json for the control panel (status.py). Stays on
+        this machine; a problem here is logged and never stops the cycle."""
+        c = self.cfg
+        try:
+            snap = status.build(
+                self.db, self.qb.torrents(category=c.category), now=self.now(),
+                quota=c.max_storage, min_free=c.min_free, interval=c.interval,
+                disk=self.disk_usage(), keep_tag=c.keep_tag, peer_stale=c.peer_stale,
+                federation_publish=c.federation_publish,
+                kits=manifest.read_kits(c.complete_dir), disk_floor=c.disk_floor)
+            status.write(c.status_file, snap)
+            return snap
+        except Exception as exc:
+            log.warning("could not write the status file: %s", exc)
+            return None
 
     def read_peers(self) -> dict | None:
         """Read the manifests of the nodes in peers.txt. Only reads and
@@ -1044,6 +1074,16 @@ def _disk_free(path: str):
             _warned_disk = True
         return None
     return usage.free
+
+
+def _disk_usage(path: str):
+    """(free, total) bytes at path for the status page, or None when the
+    mount reports no size (see _disk_free)."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return None
+    return (usage.free, usage.total) if usage.total else None
 
 
 def open_reader_status_dir(path: str | None = None) -> bool:
