@@ -18,6 +18,7 @@ pharos-ember/
 ├── docker-compose.novpn.yml  test without a VPN account
 ├── .env.example              copy to .env
 ├── feeds.txt                 the sources the controller seeds from
+├── peers.txt                 other Pharos Ember nodes this node reads (node sharing)
 ├── gluetun/                  VPN layer: keys, port forwarding, port-sync, optional Tailscale (see gluetun/NOTES.md)
 ├── qbittorrent/              one-time setup script for qBittorrent (see qbittorrent/README.md)
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
@@ -39,6 +40,7 @@ pharos-ember/
     ├── manifest.py           node-manifest.json: what this node shares, for other nodes
     ├── publish.py            publishes the manifest over IPFS (IPNS) with FEDERATION_PUBLISH
     ├── kubo.py               Kubo (IPFS) RPC API client
+    ├── peers.py              reads the manifests of the nodes in peers.txt
     └── tests/                unit tests (pytest)
 ```
 
@@ -215,6 +217,38 @@ delete the key with `docker exec alexandria-ipfs ipfs key rm pharos-ember-node`,
 because Kubo keeps republishing the record of every key it holds. The record
 then expires within 48 hours. Turning publishing on again makes a new key, so
 the node gets a new address.
+
+### Peers: reading other nodes
+
+List the nodes you want to read in `peers.txt`, one per line: a short name,
+the node's address (from `python app.py node` on that node) and `coverage`
+or `mirror`:
+
+```
+friend-pc     k51qzi5uqu5d...    coverage
+```
+
+Each cycle the controller resolves every address through Kubo, reads the
+manifest it points to and checks it: the right schema, the node it names, a
+time that isn't in the future, valid infohashes and CIDs, and at most
+`PEER_MAX_MB` (4 MB) and 50,000 items. What passes is kept in its database.
+A node that can't be reached keeps its last good list; an older list than the
+one already read is refused. Nodes you take out of `peers.txt` are forgotten
+on the next cycle. Reading works whether or not this node publishes its own
+list, but needs the `ipfs` service running.
+
+```bash
+docker exec alexandria-controller python app.py peers
+```
+
+shows each node, when it was last read, how many items and seed kits it
+lists, and how many of those this node holds too. For now that is all: no
+work a peer lists is downloaded. The next stages use these lists to add the
+works with the fewest copies first (`coverage`), and to let trusted nodes
+add works this node doesn't list (`mirror`, with caps).
+
+Peers find each other only through `peers.txt`: there is no public directory
+and no automatic discovery, so only nodes you list are read.
 
 ## Search
 
