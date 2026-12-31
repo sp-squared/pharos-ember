@@ -73,6 +73,13 @@ class Qbit:
         params = {"category": category} if category is not None else {}
         return self._call("GET", "torrents/info", params=params).json()
 
+    def trackers(self, infohash: str) -> list[dict]:
+        """The torrent's trackers, plus qBittorrent's own rows for DHT, PeX
+        and LSD (url `** [DHT] **` and so on). In those rows num_seeds and
+        num_leeches count the peers qBittorrent is connected to right now
+        that it found that way, not the whole swarm."""
+        return self._call("GET", "torrents/trackers", params={"hash": infohash}).json()
+
     def add(self, *, category: str, tags: list[str], save_path: str,
             torrent_bytes: bytes | None = None, url: str | None = None,
             filename: str = "item.torrent") -> None:
@@ -106,6 +113,14 @@ class Qbit:
 
     def start(self, hashes: list[str]) -> None:
         self._state_call("start", "resume", hashes)
+
+    def add_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/addTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
+
+    def remove_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/removeTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
 
     def delete(self, hashes: list[str], delete_files: bool = True) -> None:
         self._call("POST", "torrents/delete",

@@ -28,6 +28,14 @@ Please don't post details publicly until a fix is out.
 - Use Tailscale `serve`, never `funnel`, for remote access, so nothing is
   open to the whole internet.
 - Run `gluetun/verify-vpn.sh` after setup and after changing VPN settings to
-  check that torrent traffic only leaves through the tunnel.
+  check that torrent traffic only leaves through the tunnel. Leave
+  `VPN_GUARD=true`: the controller then stops every torrent while the tunnel
+  is down (`docker exec alexandria-controller python app.py vpn` shows what
+  it sees).
+- Use long random values for `QBIT_PASS` and `TORZNAB_API_KEY`. The
+  controller and the indexer refuse to start with empty, placeholder or
+  well-known default values.
+- CI checks that every web page and API is published on 127.0.0.1 by
+  default (`.github/scripts/check_binds.py`).
 - Use a separate WireGuard key for this node rather than one shared with
   your router or other devices.

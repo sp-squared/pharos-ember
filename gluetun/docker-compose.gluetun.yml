@@ -14,6 +14,8 @@
 #     tunnel, so 6881 on your own router does nothing and isn't published.
 #   - restarts qBittorrent, the controller and Kubo whenever Compose recreates
 #     Gluetun, because they lose their network when it goes away
+#   - gives the controller's VPN guard the forwarded port, so it can stop the
+#     torrents if qBittorrent can't be set to it
 #
 # Run from the node's top folder:
 #   docker compose -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml up -d
@@ -53,6 +55,15 @@ services:
       gluetun:
         condition: service_healthy
         restart: true
+    # The VPN guard also checks qBittorrent's port against the one Gluetun
+    # forwards, and stops the torrents if it can't make them match.
+    environment:
+      - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - FORWARDED_PORT_FILE=/gluetun/forwarded_port
+      - PORT_FORWARD_GUARD=${PORT_FORWARD_GUARD:-stop}
+      - PORT_FORWARD_GRACE_SECONDS=${PORT_FORWARD_GRACE_SECONDS:-300}
+    volumes:
+      - ${DATA_DIR}/gluetun:/gluetun:ro
 
   ipfs:
     depends_on:

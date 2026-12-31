@@ -12,11 +12,25 @@ everything it yields: pinned torrents are always added first and never pruned.
     https://example.org/list.txt           a plain list of .torrent/magnet links
     ia:<identifier>                        one Internet Archive item's torrent
     ia-search:<advancedsearch query>       Internet Archive items matching a query
+
+Collections: a `collection NAME SIZE` line starts a collection, and every
+source line after it belongs to it, up to the next `collection` line. SIZE is
+a share of MAX_STORAGE_GB (`60%`) or a fixed size (`200GB`, `1.5TB`). The
+allocator adds nothing more from a collection once its torrents take up that
+much, so one huge source can't fill the quota and starve the small ones.
+Lines above the first `collection` line belong to none and are limited only
+by MAX_STORAGE_GB.
+
+    collection wikimedia 60%
+    https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+    collection books 40%
+    ia-search:collection:gutenberg AND mediatype:texts
 """
 from __future__ import annotations
 
 import base64
 import logging
+import re
 import urllib.parse
 from dataclasses import dataclass
 
@@ -36,14 +50,103 @@ class Candidate:
     source: str = ""  # the feeds.txt line it came from (for logs)
 
 
-def read_feed_lines(path: str) -> list[str]:
+@dataclass(frozen=True)
+class Collection:
+    name: str
+    size: str               # as written: "60%" or "200GB"
+    percent: float | None   # share of MAX_STORAGE_GB, or
+    fixed: int | None       # bytes
+
+    def budget(self, max_storage: int) -> int:
+        if self.percent is not None:
+            return int(max_storage * self.percent / 100)
+        return self.fixed or 0
+
+
+@dataclass(frozen=True)
+class FeedLine:
+    line: str                       # as written in feeds.txt, `keep ` included
+    collection: str | None = None
+
+
+_COLLECTION = re.compile(r"^collection\s+(\S+)(?:\s+(.*))?$", re.IGNORECASE)
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+_SIZE = re.compile(r"^(\d+(?:\.\d+)?)\s*(%|gb|tb)$", re.IGNORECASE)
+_BAD = object()                     # lines under a header that couldn't be read
+
+
+def parse_collection(text: str) -> Collection:
+    """`collection NAME SIZE` -> Collection; ValueError says what is wrong."""
+    m = _COLLECTION.match(text.strip())
+    if not m:
+        raise ValueError("expected: collection NAME SIZE")
+    name, size = m.group(1), (m.group(2) or "").strip()
+    if not _NAME.match(name):
+        raise ValueError(f"collection name {name!r}: use letters, digits, - _ or . (up to 40)")
+    sm = _SIZE.match(size)
+    if not sm:
+        raise ValueError(f"collection {name}: size {size or '(none)'!r} should look like 60% or 200GB")
+    n, unit = float(sm.group(1)), sm.group(2).lower()
+    if unit == "%":
+        if not 0 < n <= 100:
+            raise ValueError(f"collection {name}: {size} is not between 0 and 100%")
+        return Collection(name, size, n, None)
+    if n <= 0:
+        raise ValueError(f"collection {name}: {size} must be more than 0")
+    return Collection(name, size, None, int(n * 1024 ** (3 if unit == "gb" else 4)))
+
+
+def read_feeds(path: str) -> tuple[list[FeedLine], dict[str, Collection]]:
+    """The source lines of feeds.txt, each with its collection, and the
+    collections by name. Lines under a `collection` line that can't be read
+    are left out (with a warning), so a typo never lifts a size limit."""
     try:
         with open(path, encoding="utf-8") as fh:
-            lines = [ln.strip() for ln in fh]
+            raw = [ln.strip() for ln in fh]
     except FileNotFoundError:
         log.warning("feeds file %s not found; nothing to add", path)
-        return []
-    return [ln for ln in lines if ln and not ln.startswith("#")]
+        return [], {}
+    out: list[FeedLine] = []
+    collections: dict[str, Collection] = {}
+    current = None
+    skipped = 0
+    for n, ln in enumerate(raw, 1):
+        if not ln or ln.startswith("#"):
+            continue
+        if _COLLECTION.match(ln):
+            try:
+                coll = parse_collection(ln)
+            except ValueError as exc:
+                log.warning("feeds.txt line %d: %s; the sources under it are skipped until it is fixed",
+                            n, exc)
+                current = _BAD
+                continue
+            key = coll.name.lower()
+            if key in collections and collections[key].size != coll.size:
+                log.warning("feeds.txt line %d: collection %s is listed again with %s; keeping %s",
+                            n, coll.name, coll.size, collections[key].size)
+            collections.setdefault(key, coll)
+            current = collections[key].name
+            continue
+        if current is _BAD:
+            skipped += 1
+            continue
+        out.append(FeedLine(ln, current))
+    if skipped:
+        log.warning("feeds.txt: %d source line(s) skipped under a collection line that can't be read",
+                    skipped)
+    return out, {c.name: c for c in collections.values()}
+
+
+def read_feed_lines(path: str) -> list[str]:
+    """Just the source lines of feeds.txt (collection lines left out)."""
+    return [f.line for f in read_feeds(path)[0]]
+
+
+def source_key(line: str) -> str:
+    """The text a candidate's `source` holds for a feeds.txt line: the line
+    without its `keep ` prefix."""
+    return line[5:].strip() if line.lower().startswith("keep ") else line
 
 
 def expand(line: str, session: requests.Session, ia_rows: int = 50,

@@ -1,0 +1,21 @@
+# Use the pre-built images of the controller and torznab from GitHub's
+# container registry instead of building them on this machine. They are made
+# for amd64 and arm64 (64-bit Raspberry Pi OS, most home servers) by
+# .github/workflows/images.yml.
+#
+# Add this file at the end of COMPOSE_FILE in .env, for example
+#   COMPOSE_FILE=docker-compose.yml:gluetun/docker-compose.gluetun.yml:docker-compose.images.yml
+# then
+#   docker compose pull && docker compose up -d
+#
+# PHAROS_IMAGE_TAG in .env picks the version: latest (the newest commit on
+# main, the default), a release such as 1.2.0, or one commit, such as
+# sha-8e64eff, to stay on it.
+services:
+  archive-controller:
+    image: ghcr.io/sp-squared/pharos-ember-controller:${PHAROS_IMAGE_TAG:-latest}
+    build: !reset null
+
+  torznab:
+    image: ghcr.io/sp-squared/pharos-ember-torznab:${PHAROS_IMAGE_TAG:-latest}
+    build: !reset null

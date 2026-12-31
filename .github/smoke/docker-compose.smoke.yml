@@ -1,0 +1,32 @@
+# Used only by the end-to-end smoke test (.github/smoke/run.sh), on top of
+#   docker-compose.yml + docker-compose.novpn.yml
+# SMOKE_DIR is the folder make_fixtures.py wrote. Nothing here leaves the
+# Compose network: the controller's feed and the torrent's web seed are served
+# by the `fixtures` service, and torznab gets an empty catalog.
+services:
+  fixtures:
+    build: ./controller                # same Python base image; no extra image to pull
+    command: ["python", "/smoke/serve.py", "/fixtures/www", "8000"]
+    volumes:
+      - ./.github/smoke/serve.py:/smoke/serve.py:ro
+      - ${SMOKE_DIR:?set SMOKE_DIR}/www:/fixtures/www:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  archive-controller:
+    depends_on:
+      fixtures:
+        condition: service_healthy
+    volumes:
+      - ${SMOKE_DIR}/feeds.txt:/config/feeds.txt:ro
+
+  kiwix-reader:
+    environment:
+      - CHECK_SECONDS=3
+
+  torznab:
+    volumes:
+      - ${SMOKE_DIR}/sources.txt:/config/sources.txt:ro
