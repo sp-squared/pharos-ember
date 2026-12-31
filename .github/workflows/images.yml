@@ -1,0 +1,172 @@
+# Builds the two images this repo makes, archive-controller and torznab, for
+# amd64 and arm64 (64-bit Raspberry Pi OS, most home servers), each on a
+# native GitHub runner, so nothing is emulated.
+#
+#   pull request          build and import-check both images on both
+#                         platforms; nothing is pushed
+#   push to main          publish  ghcr.io/sp-squared/pharos-ember-controller
+#                         and      ghcr.io/sp-squared/pharos-ember-torznab
+#                         as :latest and :sha-<7 characters of the commit>
+#   tag v1.2.3            publish them as :1.2.3 and :1.2
+#
+# Each platform is pushed first as <tag>-amd64 / <tag>-arm64, then one
+# multi-platform tag is made from the two. docker-compose.images.yml uses them.
+name: Images
+
+on:
+  pull_request:
+    paths:
+      - "controller/**"
+      - "torznab/**"
+      - "docker-compose.images.yml"
+      - ".github/workflows/images.yml"
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+# Pull requests get a read-only token; only the jobs that publish ask for
+# packages: write, and their push steps never run for a pull request.
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # publish only from main or a version tag, never from a pull request
+  PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+
+jobs:
+  build:
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [controller, torznab]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name and tag
+        id: name
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          case "$GITHUB_REF" in
+            refs/tags/v*) tag=${GITHUB_REF_NAME#v} ;;
+            *)            tag=latest ;;
+          esac
+          echo "ref=ghcr.io/$owner/pharos-ember-$IMAGE:$tag-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          IMAGE: ${{ matrix.image }}
+          REF: ${{ steps.name.outputs.ref }}
+        run: |
+          docker build --platform "linux/${{ matrix.arch }}" --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.title=pharos-ember-$IMAGE" \
+            --label "org.opencontainers.image.description=Pharos Ember $IMAGE" \
+            -t "$REF" "./$IMAGE"
+
+      - name: Check that the image's code and packages load
+        env:
+          REF: ${{ steps.name.outputs.ref }}
+        run: |
+          docker run --rm --entrypoint python "$REF" -c \
+            "import platform, app; print('ok', platform.machine())"
+          docker run --rm --entrypoint python "$REF" -m pip check
+
+      - name: Push this platform
+        if: env.PUBLISH == 'true'
+        env:
+          REF: ${{ steps.name.outputs.ref }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$REF"
+          docker logout ghcr.io
+
+  publish:
+    name: publish ${{ matrix.image }}
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [controller, torznab]
+    steps:
+      - name: Make the multi-platform tags
+        env:
+          IMAGE: ${{ matrix.image }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          name="ghcr.io/$owner/pharos-ember-$IMAGE"
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              version=${GITHUB_REF_NAME#v}
+              src=$version
+              tags="-t $name:$version -t $name:${version%.*}" ;;
+            *)
+              src=latest
+              tags="-t $name:latest -t $name:sha-${GITHUB_SHA::7}" ;;
+          esac
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $tags "$name:$src-amd64" "$name:$src-arm64"
+          docker buildx imagetools inspect "$name:$src"
+          docker logout ghcr.io
+
+  compose:
+    name: docker-compose.images.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the override with and without the VPN
+        # Placeholders only satisfy the required variables; nothing is started.
+        run: |
+          cat > "$RUNNER_TEMP/ci.env" <<'VARS'
+          QBIT_PASS=ci-placeholder
+          TORZNAB_API_KEY=ci-placeholder
+          VPN_SERVICE_PROVIDER=custom
+          WIREGUARD_ADDRESSES=10.0.0.2/32
+          WIREGUARD_PRIVATE_KEY=ci-placeholder
+          VARS
+          for vpn in gluetun/docker-compose.gluetun.yml docker-compose.novpn.yml; do
+            out=$(docker compose --env-file .env.example --env-file "$RUNNER_TEMP/ci.env" \
+                    -f docker-compose.yml -f "$vpn" -f docker-compose.images.yml config)
+            for svc in controller torznab; do
+              echo "$out" | grep -q "image: ghcr.io/sp-squared/pharos-ember-$svc:latest" \
+                || { echo "$vpn: no pre-built $svc image"; exit 1; }
+            done
+            if echo "$out" | grep -q "build:"; then
+              echo "$vpn: a service would still be built"; exit 1
+            fi
+            echo "ok    $vpn + docker-compose.images.yml"
+          done

@@ -431,6 +431,33 @@ A pinned line reads `image: name:tag@sha256:digest`. Docker uses the digest;
 the tag is there so a person can read it. If the two ever disagree, the
 digest wins.
 
+### Pre-built images (amd64 and arm64)
+
+The controller and torznab are built from this repo, so by default
+`docker compose up -d --build` builds them on your machine. GitHub Actions
+(`.github/workflows/images.yml`) also builds both for amd64 and arm64 (64-bit
+Raspberry Pi OS and most home servers) and publishes them on GitHub's
+container registry:
+
+| Service | Image |
+|---|---|
+| archive-controller | `ghcr.io/sp-squared/pharos-ember-controller` |
+| torznab | `ghcr.io/sp-squared/pharos-ember-torznab` |
+
+Tags: `latest` is the newest commit on main, `sha-<7 characters>` one commit,
+and a release tag `v1.2.3` publishes `1.2.3` and `1.2`. To use them instead of
+building, add `docker-compose.images.yml` at the end of `COMPOSE_FILE` in
+`.env`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:gluetun/docker-compose.gluetun.yml:docker-compose.images.yml
+PHAROS_IMAGE_TAG=latest     # or a release, or sha-xxxxxxx to stay on one commit
+```
+
+then `docker compose pull && docker compose up -d`. Unlike the other images,
+these follow a tag rather than a digest; set `PHAROS_IMAGE_TAG` to a
+`sha-` tag to keep one exact build.
+
 ### Weekly update check
 
 Every Friday evening (Pacific time), GitHub's Dependabot looks for new
@@ -607,6 +634,21 @@ pip install requests defusedxml libzim pytest
 (cd torznab && python -m pytest -q)           # 40 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
+```
+
+The end-to-end smoke test starts the node without the VPN, gives the
+controller one tiny `.torrent` of a real `.zim` (served, with the book as a
+web seed, by a container on the same Compose network), and checks that the
+controller's state lists it as seeding, that the Kiwix reader reloads for it
+and for a second book, and that the node manifest is valid JSON that lists
+it. GitHub Actions runs it on every pull request (`.github/workflows/smoke.yml`).
+To run it yourself (Docker with Compose, and libzim from
+`controller/requirements.txt`; not on a machine where your node is running, since
+it uses the same container names and ports):
+
+```bash
+pip install -r controller/requirements.txt
+.github/smoke/run.sh
 ```
 
 ## What has been tested
