@@ -40,12 +40,18 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py manifest        the node manifest: what this node seeds, for other nodes
     python app.py node            this node's IPNS address and its last publish
     python app.py peers           the other nodes in peers.txt and what they hold
+    python app.py vpn             the tunnel, qBittorrent's interface and port, held torrents
 
 Each cycle it also writes node-manifest.json in the state folder: the finished
 torrents and seed kits this node shares, for other Pharos Ember nodes (see
 manifest.py). With FEDERATION_PUBLISH=true it also publishes that file over
 IPFS under the node's own key, so other nodes can read it (see publish.py),
 and reads the manifests of the nodes listed in peers.txt (see peers.py).
+
+Beside the loop, the VPN guard (vpnguard.py) checks the tunnel every 15 s and
+stops every torrent while it is down; no cycle runs while it holds them.
+At start the controller refuses an empty, placeholder or well-known default
+QBIT_PASS (see credential_problems).
 """
 from __future__ import annotations
 
@@ -56,6 +62,7 @@ import os
 import shutil
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
@@ -71,6 +78,7 @@ from publish import Publisher
 from qbit import Qbit, QbitError
 from statedb import IN_CLIENT, StateDB
 from torrentmeta import TorrentInfo, scrape_seeders
+from vpnguard import GuardSettings, VpnGuard
 
 log = logging.getLogger("alexandria")
 GB = 1024 ** 3
@@ -132,6 +140,16 @@ class Config:
     # imports from `mirror` peers: total size cap (-1 = 10% of MAX_STORAGE_GB) and per cycle
     peer_import_gb: float = env("PEER_IMPORT_MAX_GB", -1, float)
     peer_import_per_cycle: int = env("PEER_IMPORT_MAX_PER_CYCLE", 5, int)
+    # VPN guard (vpnguard.py): stop all torrents while the tunnel is down
+    vpn_guard: bool = env("VPN_GUARD", True, bool)
+    vpn_interface: str = env("VPN_INTERFACE", "tun0")
+    vpn_health_url: str = env("VPN_HEALTH_URL", "http://127.0.0.1:9999")
+    vpn_guard_interval: float = env("VPN_GUARD_INTERVAL_SECONDS", 15, float)
+    vpn_guard_grace: float = env("VPN_GUARD_GRACE_SECONDS", 30, float)
+    port_forwarding: bool = env("VPN_PORT_FORWARDING", False, bool)
+    forwarded_port_file: str = env("FORWARDED_PORT_FILE", "/gluetun/forwarded_port")
+    port_forward_grace: float = env("PORT_FORWARD_GRACE_SECONDS", 300, float)
+    port_forward_guard: str = env("PORT_FORWARD_GUARD", "stop")
 
     @property
     def peer_import_cap(self) -> int:
@@ -144,6 +162,11 @@ class Config:
             raise ValueError(f"OVER_QUOTA_ACTION must be one of {', '.join(OVER_QUOTA_ACTIONS)}")
         # qBittorrent speed limits from .env; a typo stops the controller at start
         self.limits = bandwidth.preferences(lambda k: os.environ.get(k, ""))
+        self.guard = GuardSettings(
+            interface=self.vpn_interface, health_url=self.vpn_health_url,
+            grace=self.vpn_guard_grace, port_forwarding=self.port_forwarding,
+            port_file=self.forwarded_port_file, port_grace=self.port_forward_grace,
+            port_action=self.port_forward_guard)
 
     @property
     def complete_dir(self):
@@ -164,6 +187,53 @@ class Config:
     @property
     def manifest_file(self):
         return os.path.join(self.state_dir, manifest.FILE_NAME)
+
+
+# ------------------------------------------------------------------ secrets
+# Placeholders and the well-known defaults people forget to change. Compared
+# with case, spaces, dashes and underscores ignored.
+WEAK_PASSWORDS = {
+    "admin", "adminadmin", "administrator", "changeme", "changethis", "default",
+    "letmein", "pass", "passw0rd", "password", "password1", "placeholder",
+    "qbittorrent", "qwerty", "secret", "test", "example", "yourpassword",
+    "123456", "1234567", "12345678", "123456789", "1234567890", "000000", "111111",
+}
+PLACEHOLDER_HINTS = ("changeme", "placeholder", "yourpass", "replaceme", "example", "xxxx")
+QBIT_MIN_PASSWORD = 6            # qBittorrent's own minimum
+QBIT_GOOD_PASSWORD = 12          # shorter still starts, with a warning
+
+
+def _norm(value: str) -> str:
+    return "".join(ch for ch in value.lower() if ch not in " -_.")
+
+
+def looks_like_placeholder(value: str) -> bool:
+    v = value.strip()
+    n = _norm(v)
+    return (n in WEAK_PASSWORDS or any(h in n for h in PLACEHOLDER_HINTS)
+            or (v.startswith("<") and v.endswith(">")) or (n and len(set(n)) == 1))
+
+
+def credential_problems(user: str, password: str) -> tuple[list[str], list[str]]:
+    """(errors, warnings) for the qBittorrent login in .env. An error stops
+    the controller at start; it never prints the password."""
+    errors, warnings = [], []
+    if not password:
+        errors.append("QBIT_PASS is empty. Set it in .env (see README: first start of qBittorrent).")
+        return errors, warnings
+    if looks_like_placeholder(password):
+        errors.append("QBIT_PASS is a placeholder or a well-known default password. "
+                      "Pick a long random one, put it in .env and run "
+                      "qbittorrent/setup_qbittorrent.py (README step 2).")
+    elif user and _norm(password) == _norm(user):
+        errors.append("QBIT_PASS is the same as QBIT_USER. Pick a long random password.")
+    elif len(password) < QBIT_MIN_PASSWORD:
+        errors.append(f"QBIT_PASS is shorter than {QBIT_MIN_PASSWORD} characters, "
+                      "which qBittorrent refuses.")
+    elif len(password) < QBIT_GOOD_PASSWORD:
+        warnings.append(f"QBIT_PASS has fewer than {QBIT_GOOD_PASSWORD} characters; "
+                        "a longer random one is safer.")
+    return errors, warnings
 
 
 def alloc_size(t: dict) -> int:
@@ -936,6 +1006,8 @@ def cli(cfg: Config, args: list[str]) -> int:
                 fails = p.get("fails") or 0
                 print(f"{'':16} last try failed: {p['error']}"
                       + (f" ({fails} times in a row, so it's tried less often)" if fails > 1 else ""))
+    elif cmd == "vpn":
+        return vpn_status(cfg)
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")
@@ -945,6 +1017,37 @@ def cli(cfg: Config, args: list[str]) -> int:
         print(__doc__)
         return 2
     return 0
+
+
+def vpn_status(cfg: Config) -> int:
+    if not cfg.vpn_guard:
+        print("VPN guard is off (VPN_GUARD=false, e.g. docker-compose.novpn.yml)")
+    guard = VpnGuard(Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass), cfg.guard)
+    rep = guard.report()
+    bad = 0
+    if rep.tunnel_problem:
+        print(f"tunnel:     DOWN - {rep.tunnel_problem}")
+        bad = 1
+    else:
+        print(f"tunnel:     up ({cfg.vpn_interface}, Gluetun healthy)")
+    if rep.qbit_error:
+        print(f"qBittorrent: not reachable ({rep.qbit_error})")
+        return 1
+    iface_ok = rep.qbit_interface == cfg.vpn_interface
+    print(f"qBittorrent: bound to {rep.qbit_interface or 'any interface'}"
+          f"{'' if iface_ok else f' (should be {cfg.vpn_interface})'}, listening on port {rep.qbit_port}")
+    if cfg.port_forwarding:
+        if rep.forwarded_port is None:
+            print(f"forwarded:  no port from Gluetun yet ({cfg.forwarded_port_file})")
+        else:
+            same = rep.forwarded_port == rep.qbit_port
+            print(f"forwarded:  {rep.forwarded_port}{'' if same else ' (qBittorrent differs)'}")
+    else:
+        print("forwarded:  port forwarding is off (VPN_PORT_FORWARDING)")
+    print(f"held:       {len(rep.held)} torrent(s) stopped by the VPN guard")
+    for name in rep.held[:20]:
+        print(f"            {name}")
+    return bad or (0 if iface_ok else 1)
 
 
 # ------------------------------------------------------------------ main loop
@@ -958,20 +1061,37 @@ def main(argv: list[str]) -> int:
         return 1
     if argv and argv[0] not in ("once", "run"):
         return cli(cfg, argv)
-    if not cfg.qbit_pass:
-        log.error("QBIT_PASS is empty. Set it in .env (see README: first start of qBittorrent).")
+    errors, warnings = credential_problems(cfg.qbit_user, cfg.qbit_pass)
+    for msg in warnings:
+        log.warning("%s", msg)
+    if errors:
+        for msg in errors:
+            log.error("%s", msg)
         return 1
     stop = {"now": False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+    halt = threading.Event()
+
+    def on_term(*_):
+        stop.update(now=True)
+        halt.set()
+    signal.signal(signal.SIGTERM, on_term)
 
     make_dirs(cfg.complete_dir, cfg.incomplete_dir)
     kiwix_library.refresh(cfg.library_file, cfg.complete_dir)   # reader needs the file at start
     qb = Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass)
     alloc = Allocator(cfg, qb)
     once = bool(argv and argv[0] == "once")
+    guard = start_guard(cfg, halt) if cfg.vpn_guard and not once else None
+    if not cfg.vpn_guard:
+        log.warning("VPN guard is off (VPN_GUARD=false): torrents keep running if the VPN drops")
     logged_in = False
     while not stop["now"]:
         wait = cfg.interval
+        if guard is not None and guard.held:
+            # nothing is added or restarted while the VPN guard holds the torrents
+            log.info("cycle skipped: torrents are stopped because %s", guard.reason)
+            halt.wait(60)
+            continue
         try:
             if not logged_in:
                 qb.login()
@@ -995,8 +1115,30 @@ def main(argv: list[str]) -> int:
         deadline = time.time() + wait
         while not stop["now"] and time.time() < deadline:
             time.sleep(1)
+    halt.set()
     alloc.db.close()
     return 0
+
+
+def start_guard(cfg: Config, halt: threading.Event) -> VpnGuard:
+    """Run the VPN guard in its own thread, with its own qBittorrent session
+    and its own connection to the state file (SQLite connections stay in the
+    thread that made them)."""
+    state: dict = {}
+
+    def on_event(event: str, detail: str) -> None:
+        try:
+            if "db" not in state:
+                state["db"] = StateDB(cfg.db_file)
+            state["db"].event(None, event, detail)
+        except Exception:                  # the log line already says it
+            log.debug("could not record %s", event, exc_info=True)
+
+    guard = VpnGuard(Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass), cfg.guard,
+                     on_event=on_event)
+    threading.Thread(target=guard.run, args=(halt, cfg.vpn_guard_interval),
+                     daemon=True, name="vpn-guard").start()
+    return guard
 
 
 if __name__ == "__main__":
