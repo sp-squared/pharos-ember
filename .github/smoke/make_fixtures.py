@@ -14,7 +14,7 @@ Writes into OUT_DIR:
     sources.txt                     an empty catalog for torznab (no outside fetches)
     info.json                       what the checks expect (infohash, size, titles)
 
-Needs libzim (the version in torznab/requirements.txt).
+Needs libzim (the version in controller/requirements.txt).
 """
 from __future__ import annotations
 

@@ -11,7 +11,7 @@
 #
 # Run from anywhere in the repo:  .github/smoke/run.sh
 # Needs Docker with Compose, and python3 with libzim (pip install -r
-# torznab/requirements.txt). Uses the container names and ports of a real node
+# controller/requirements.txt). Uses the container names and ports of a real node
 # (alexandria-*, 8080, 8081, 9090), so don't run it where your node is running.
 # GitHub Actions runs it in .github/workflows/smoke.yml.
 set -euo pipefail

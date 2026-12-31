@@ -643,11 +643,11 @@ controller's state lists it as seeding, that the Kiwix reader reloads for it
 and for a second book, and that the node manifest is valid JSON that lists
 it. GitHub Actions runs it on every pull request (`.github/workflows/smoke.yml`).
 To run it yourself (Docker with Compose, and libzim from
-`torznab/requirements.txt`; not on a machine where your node is running, since
+`controller/requirements.txt`; not on a machine where your node is running, since
 it uses the same container names and ports):
 
 ```bash
-pip install -r torznab/requirements.txt
+pip install -r controller/requirements.txt
 .github/smoke/run.sh
 ```
 
