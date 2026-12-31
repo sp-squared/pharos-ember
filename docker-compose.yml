@@ -161,7 +161,9 @@ services:
       - controller-data:/data
       - ./feeds.txt:/config/feeds.txt:ro
       - ./peers.txt:/config/peers.txt:ro
-      - reader-status:/reader-status:ro          # the Kiwix reader's state, for `python app.py check`
+      # the Kiwix reader's state, for `python app.py check`; read-write only so the
+      # controller can let the reader (an unprivileged user) write into it
+      - reader-status:/reader-status
     deploy:
       resources:
         limits:

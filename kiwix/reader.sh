@@ -13,6 +13,7 @@ STATUS_FILE=${STATUS_FILE:-}
 pid=""
 current=""
 state=starting
+status_warned=""
 since=$(date +%s)
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') reader: $*"; }
@@ -36,7 +37,7 @@ write_status() {
   alive=0; http=none
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then alive=1; http=$(http_check); fi
   tmp="$STATUS_FILE.tmp"
-  {
+  if ( {
     echo "updated=$(date +%s)"
     echo "state=$state"
     echo "since=$since"
@@ -45,7 +46,13 @@ write_status() {
     echo "running=$alive"
     echo "http=$http"
     if [ -n "$current" ]; then printf '%s\n' "$current" | sed 's/^/book=/'; fi
-  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATUS_FILE" 2>/dev/null
+  } > "$tmp" ) 2>/dev/null && mv -f "$tmp" "$STATUS_FILE" 2>/dev/null; then
+    status_warned=""
+  elif [ -z "$status_warned" ]; then
+    # say it once, not every minute; the controller opens the folder when it starts
+    log "can't write $STATUS_FILE ($(id -un 2>/dev/null || id -u) can't write there); restart the controller: docker compose restart archive-controller"
+    status_warned=1
+  fi
   return 0
 }
 

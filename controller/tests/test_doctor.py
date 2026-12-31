@@ -298,3 +298,14 @@ def test_controller_pins_share_limits_at_start(tmp_path):
     assert q.pinned == [(["a" * 40], -1)]
     assert q.prefs["dht"] is True and q.prefs["bypass_local_auth"] is False
     assert "listen_port" not in q.prefs and "current_network_interface" not in q.prefs
+
+
+def test_controller_opens_reader_status_folder(tmp_path):
+    """The reader runs as an unprivileged user and Docker makes the shared
+    volume owned by root, so the controller opens it (1777) before the reader starts."""
+    folder = tmp_path / "reader-status"
+    folder.mkdir(mode=0o755)
+    assert app.open_reader_status_dir(str(folder)) is True
+    assert (folder.stat().st_mode & 0o7777) == 0o1777
+    assert app.open_reader_status_dir(str(folder)) is True          # already open: no change
+    assert app.open_reader_status_dir(str(tmp_path / "missing")) is False

@@ -1043,6 +1043,26 @@ def _disk_free(path: str):
     return usage.free
 
 
+def open_reader_status_dir(path: str | None = None) -> bool:
+    """Let the Kiwix reader write its status file. The reader image runs as an
+    unprivileged user (uid 1001 in kiwix-serve 4.0) while Docker creates the
+    shared reader-status volume owned by root, so the controller, which runs as
+    root and starts first, makes the folder writable for everyone (1777, like
+    /tmp). Only the reader writes there; the folder holds one small text file."""
+    folder = path or os.path.dirname(os.environ.get("READER_STATUS_FILE",
+                                                    "/reader-status/reader.status"))
+    if not os.path.isdir(folder):
+        return False
+    try:
+        if (os.stat(folder).st_mode & 0o7777) != 0o1777:
+            os.chmod(folder, 0o1777)
+        return True
+    except OSError as exc:
+        log.warning("could not let the Kiwix reader write %s (%s): "
+                    "`python app.py check` won't see the reader", folder, exc)
+        return False
+
+
 def make_dirs(*paths: str) -> None:
     """Create folders; when running as root, hand them to PUID/PGID so
     qBittorrent (which runs as that user) can write into them."""
@@ -1258,6 +1278,7 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, on_term)
 
     make_dirs(cfg.complete_dir, cfg.incomplete_dir)
+    open_reader_status_dir()                                    # before the reader starts
     kiwix_library.refresh(cfg.library_file, cfg.complete_dir)   # reader needs the file at start
     qb = Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass)
     alloc = Allocator(cfg, qb)
