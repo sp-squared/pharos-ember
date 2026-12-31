@@ -303,10 +303,14 @@ class StateDB:
         self.db.execute("INSERT INTO events(at, infohash, event, detail) VALUES(?,?,?,?)",
                         (self.now(), infohash, event, detail))
 
-    def events(self, limit: int = 50) -> list[dict]:
+    def events(self, limit: int = 50, kinds: tuple[str, ...] | None = None) -> list[dict]:
+        where, args = "", [limit]
+        if kinds:
+            where = f"WHERE e.event IN ({','.join('?' * len(kinds))}) "
+            args = [*kinds, limit]
         rows = self.db.execute(
             "SELECT e.*, t.name FROM events e LEFT JOIN torrents t USING(infohash) "
-            "ORDER BY e.id DESC LIMIT ?", (limit,))
+            f"{where}ORDER BY e.id DESC LIMIT ?", args)
         return [dict(r) for r in rows]
 
     def get_kv(self, key: str, default=None):

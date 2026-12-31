@@ -15,6 +15,16 @@ https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
 # Internet Archive: Project Gutenberg public-domain texts
 ia-search:collection:gutenberg AND mediatype:texts
 
+# Collections: a line `collection NAME SIZE` gives the sources under it (up to
+# the next collection line) at most SIZE of MAX_STORAGE_GB, as a share (60%)
+# or a size (200GB), so one huge source can't crowd out the small ones. Lines
+# above the first collection line are limited by MAX_STORAGE_GB only.
+# `python app.py collections` shows what each one holds. For example:
+#   collection wikimedia 60%
+#   https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+#   collection books 40%
+#   ia-search:collection:gutenberg AND mediatype:texts
+
 # Seed kits (seed-kits/README.md) are added by seed-kits/seedkit.py, not here.
 # On another node, pin a kit with its magnet link:
 # keep magnet:?xt=urn:btih:...

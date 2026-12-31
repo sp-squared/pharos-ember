@@ -24,8 +24,22 @@ a stalled one or one whose tracker is gone keeps seeding forever, because
 archive swarms depend on peers that come back now and then. Removing torrents
 is opt-in (PRUNE_WELL_SEEDED, OVER_QUOTA_ACTION=remove), and even then only
 torrents with at least PRUNE_SEEDERS seeders elsewhere are removed once
-finished. Torrents tagged `alexandria-keep` (or from a `keep ` line in
-feeds.txt) are never stopped or removed.
+finished. Rotation (PRUNE_WELL_SEEDED=true) removes such a torrent only to
+fit a dying one, with 1 to PRUNE_FOR_SEEDERS seeders, that doesn't fit
+otherwise, and only after a working tracker confirms the count;
+PRUNE_WELL_SEEDED=dry-run logs what it would remove and removes nothing. It
+never removes torrents tagged `alexandria-keep` (or from a `keep ` line in
+feeds.txt), seed kits, torrents you put in its category by hand, or torrents
+it pinned in IPFS. Every removal is logged (`python app.py evictions`).
+
+Collections: `collection NAME SIZE` lines in feeds.txt give the sources under
+them a share of MAX_STORAGE_GB (see sources.py); nothing more is added from a
+collection once it holds that much, and rotation for one of its torrents only
+removes torrents of the same collection when the collection is what's full.
+
+Rare torrents in IPFS: with IPFS_PIN_RARE=true it pins finished torrents
+whose trackers are dead or that have IPFS_RARE_SEEDERS seeders or fewer in
+Kubo, by reference, and lists their CID in the node manifest (see rarepin.py).
 
 It only ever touches torrents in its own category, never ones you added
 yourself.
@@ -37,6 +51,8 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py list [STATUS]   every torrent it knows, or those with STATUS
     python app.py events [N]      the last N things it did (default 30)
     python app.py allow HASH      let it add a torrent again that you removed by hand
+    python app.py evictions [N]   the last N torrents it removed or would remove (dry-run)
+    python app.py collections     each collection in feeds.txt: its size limit and use
     python app.py manifest        the node manifest: what this node seeds, for other nodes
     python app.py node            this node's IPNS address and its last publish
     python app.py peers           the other nodes in peers.txt and what they hold
@@ -73,6 +89,7 @@ import sources
 import peers
 import status
 from kubo import Kubo, KuboError
+from rarepin import RarePinner
 from publish import Publisher
 from qbit import Qbit, QbitError
 from statedb import IN_CLIENT, StateDB
@@ -81,6 +98,9 @@ from torrentmeta import TorrentInfo, scrape_seeders
 log = logging.getLogger("alexandria")
 GB = 1024 ** 3
 OVER_QUOTA_ACTIONS = ("stop", "remove", "none")
+PRUNE_MODES = {"1": "on", "true": "on", "yes": "on", "on": "on",
+               "": "off", "0": "off", "false": "off", "no": "off", "off": "off",
+               "dry-run": "dry-run", "dryrun": "dry-run", "dry_run": "dry-run"}
 
 
 def env(name, default, cast=str):
@@ -110,8 +130,11 @@ class Config:
     downloads: str = env("DOWNLOADS_DIR", "/downloads")
     category: str = env("CATEGORY", env("ARCHIVE_CATEGORY", "archive-seed"))
     keep_tag: str = env("KEEP_TAG", "alexandria-keep")
-    prune: bool = env("PRUNE_WELL_SEEDED", False, bool)
+    # false (default), true, or dry-run (log what would be removed, remove nothing)
+    prune: str = env("PRUNE_WELL_SEEDED", "false")
     prune_seeders: int = env("PRUNE_SEEDERS", 10, int)
+    # only torrents with 1 to this many swarm seeders can make it remove others
+    prune_for: int = env("PRUNE_FOR_SEEDERS", 2, int)
     over_quota: str = env("OVER_QUOTA_ACTION", "stop").lower()
     max_adds: int = env("MAX_ADDS_PER_CYCLE", 10, int)
     max_lookups: int = env("MAX_LOOKUPS_PER_CYCLE", 100, int)
@@ -138,6 +161,15 @@ class Config:
     # imports from `mirror` peers: total size cap (-1 = 10% of MAX_STORAGE_GB) and per cycle
     peer_import_gb: float = env("PEER_IMPORT_MAX_GB", -1, float)
     peer_import_per_cycle: int = env("PEER_IMPORT_MAX_PER_CYCLE", 5, int)
+    # rare torrents pinned in IPFS by reference (rarepin.py); off by default
+    ipfs_pin_rare: bool = env("IPFS_PIN_RARE", False, bool)
+    ipfs_rare_seeders: int = env("IPFS_RARE_SEEDERS", 2, int)
+    ipfs_library: str = env("IPFS_LIBRARY_DIR", "/data/library")   # DOWNLOADS_DIR as Kubo sees it
+    ipfs_pin_item_max: int = int(env("IPFS_PIN_ITEM_MAX_GB", 20, float) * GB)
+    ipfs_pin_total_max: int = int(env("IPFS_PIN_TOTAL_MAX_GB", 200, float) * GB)
+    ipfs_pin_per_cycle: int = env("IPFS_PIN_PER_CYCLE", 1, int)
+    swarm_check: float = env("SWARM_CHECK_HOURS", 24, float) * 3600
+    swarm_checks_per_cycle: int = env("SWARM_CHECKS_PER_CYCLE", 50, int)
 
     @property
     def peer_import_cap(self) -> int:
@@ -148,6 +180,12 @@ class Config:
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
             raise ValueError(f"OVER_QUOTA_ACTION must be one of {', '.join(OVER_QUOTA_ACTIONS)}")
+        raw = str(self.prune).strip().lower() if not isinstance(self.prune, bool) else \
+            ("true" if self.prune else "false")
+        if raw not in PRUNE_MODES:
+            raise ValueError("PRUNE_WELL_SEEDED must be false, true or dry-run")
+        self.prune_mode = PRUNE_MODES[raw]
+        self.prune = self.prune_mode != "off"
         # qBittorrent speed limits from .env; a typo stops the controller at start
         self.limits = bandwidth.preferences(lambda k: os.environ.get(k, ""))
 
@@ -220,6 +258,10 @@ class Allocator:
             timeout=cfg.peer_timeout, own_address=lambda: self.publisher.state().get("name"),
             max_reads=cfg.peer_reads, interval=cfg.peer_interval,
             max_total_items=cfg.peer_max_items)
+        self.rare = RarePinner(cfg, qb, Kubo(cfg.ipfs_api), self.db, now)
+        self._kits: set[str] = set()
+        self._collections: dict[str, sources.Collection] = {}
+        self._source_coll: dict[str, str] = {}
 
     # ---- setup
     def configure_qbit(self) -> None:
@@ -257,8 +299,10 @@ class Allocator:
         everything = self.qb.torrents()
         ours = [t for t in everything if t.get("category") == c.category]
         self.sync(ours, {t["hash"].lower() for t in everything})
-        summary = {"added": [], "pruned": [], "over_quota": [], "restarted": [],
-                   "disk_low": None, "held_for_disk": []}
+        self._kits = set(manifest.read_kits(c.complete_dir))
+        summary = {"added": [], "pruned": [], "would_prune": [], "over_quota": [],
+                   "restarted": [], "disk_low": None, "held_for_disk": [], "ipfs_pinned": []}
+        self._would = summary["would_prune"]
 
         summary["over_quota"] = self.handle_over_quota(ours)
         if summary["over_quota"] and c.over_quota == "remove":
@@ -275,29 +319,40 @@ class Allocator:
         available = self.available(used, ours)
         present = {t["hash"].lower() for t in everything}
         import_used, imports = self.db.imported_bytes(), 0
+        candidates = [] if low else self.ranked_candidates(present)
+        budgets, coll_used, coll_of = self.collection_use(ours)
 
-        for cand in ([] if low else self.ranked_candidates(present)):
+        for cand in candidates:
             if len(summary["added"]) >= c.max_adds:
                 break
             size = cand["size"]
+            coll = cand.get("collection")
+            coll_left = budgets[coll] - coll_used.get(coll, 0) if coll in budgets else None
             if cand.get("import"):          # from a `mirror` peer: capped, never makes room
                 if (imports >= c.peer_import_per_cycle or not size
                         or import_used + size > c.peer_import_cap or size > available):
                     continue
             if size is None:                 # magnet with unknown size: one at a time
-                if pending or available <= 0:
+                if pending or available <= 0 or (coll_left is not None and coll_left <= 0):
                     continue
                 pending = True
-            elif size > c.max_storage or (c.max_torrent and size > c.max_torrent):
+            elif (size > c.max_storage or (c.max_torrent and size > c.max_torrent)
+                  or (coll in budgets and size > budgets[coll])):
                 continue
-            elif size > available:
-                freed = self.make_room(cand, size - available, ours) if c.prune else []
+            elif size > (room := available if coll_left is None else min(available, coll_left)):
+                # the collection is what's full: only its own torrents make room
+                scope = ({h for h, k in coll_of.items() if k == coll}
+                         if coll_left is not None and size > coll_left else None)
+                freed = self.make_room(cand, size - room, ours, scope) if c.prune else []
                 if not freed:
                     continue
                 summary["pruned"] += [t["name"] for t in freed]
                 freed_hashes = {t["hash"] for t in freed}
                 ours = [t for t in ours if t["hash"] not in freed_hashes]
                 available += sum(alloc_size(t) for t in freed)
+                for t in freed:
+                    if coll_of.get(t["hash"]):
+                        coll_used[coll_of[t["hash"]]] -= alloc_size(t)
             try:
                 self.add(cand)
             except (QbitError, requests.RequestException) as exc:
@@ -310,6 +365,8 @@ class Allocator:
                 import_used += size
             available -= size or 0
             used += size or 0
+            if coll in budgets:
+                coll_used[coll] = coll_used.get(coll, 0) + (size or 0)
 
         if summary["added"]:
             books = kiwix_library.refresh(c.library_file, c.complete_dir)
@@ -319,16 +376,23 @@ class Allocator:
                         "Free some space; it all starts again by itself.", low,
                         len(summary["held_for_disk"]))
         else:
+            try:
+                summary["ipfs_pinned"] = self.rare.run(ours, self._kits)
+            except Exception as exc:          # IPFS trouble never stops the cycle
+                log.warning("rare-torrent IPFS pinning failed this cycle: %s", exc)
             self.write_manifest()
             self.read_peers()
         items = kiwix_library.count_items(c.complete_dir)
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
                                     "items": items, **summary})
         self.write_status()
-        log.info("cycle done: %d added, %d pruned, %d over quota, %d restarted; "
+        log.info("cycle done: %d added, %d pruned%s, %d over quota, %d restarted%s; "
                  "%s of %s allocated; %s",
-                 len(summary["added"]), len(summary["pruned"]), len(summary["over_quota"]),
-                 len(summary["restarted"]), _fmt_size(used) if used else "0", _fmt_size(c.max_storage),
+                 len(summary["added"]), len(summary["pruned"]),
+                 f" ({len(summary['would_prune'])} would be, dry run)" if summary["would_prune"] else "",
+                 len(summary["over_quota"]), len(summary["restarted"]),
+                 f", {len(summary['ipfs_pinned'])} pinned in IPFS" if summary["ipfs_pinned"] else "",
+                 _fmt_size(used) if used else "0", _fmt_size(c.max_storage),
                  on_node(items, books))
         return summary
 
@@ -347,8 +411,9 @@ class Allocator:
                     log.warning("IPFS (Kubo) not ready for publishing: %s", exc)
             ours = self.qb.torrents(category=c.category)
             rows = {r["infohash"]: r for r in self.db.all()}
+            pins = {ih: p["cid"] for ih, p in self.rare.pins().items() if p.get("cid")}
             m = manifest.build(ours, rows, manifest.read_kits(c.complete_dir), c.keep_tag,
-                               self.now(), node=node)
+                               self.now(), node=node, pins=pins)
             if manifest.write(c.manifest_file, m):
                 log.info("node manifest: %d finished item(s), %d seed kit(s)",
                          len(m["items"]), len(m["kits"]))
@@ -441,7 +506,11 @@ class Allocator:
         lookups, out, seen = 0, [], set()
         copies = self.peer_copies()
         listed: set[str] = set()
-        for line in sources.read_feed_lines(c.feeds_file):
+        feed_lines, self._collections = sources.read_feeds(c.feeds_file)
+        self._source_coll = {sources.source_key(f.line): f.collection
+                             for f in feed_lines if f.collection}
+        for fl in feed_lines:
+            line = fl.line
             try:
                 expanded = sources.expand(line, self.http, ia_rows=c.ia_rows)
             except Exception as exc:
@@ -468,7 +537,7 @@ class Allocator:
                     continue
                 out.append({**meta, "url": cand.url, "keep": cand.keep, "source": cand.source,
                             "seeders": self.seeders(ih, meta["trackers"]),
-                            "copies": copies.get(ih, 0)})
+                            "copies": copies.get(ih, 0), "collection": fl.collection})
         out += self.mirror_candidates(present, listed, copies)
         # pinned first; then fewest copies on the other nodes in peers.txt (up to
         # FEDERATION_TARGET_COPIES: past that, all count as covered); then fewest
@@ -477,6 +546,24 @@ class Allocator:
         out.sort(key=lambda m: (not m["keep"], min(m["copies"], cap), m["seeders"] is None,
                                 m["seeders"] or 0))
         return out
+
+    def collection_use(self, ours: list[dict]) -> tuple[dict, dict, dict]:
+        """({collection: budget bytes}, {collection: bytes allocated},
+        {torrent hash: collection}) from the last read of feeds.txt. A torrent
+        belongs to the collection of the feeds.txt line it came from."""
+        c = self.cfg
+        budgets = {name: coll.budget(c.max_storage) for name, coll in self._collections.items()}
+        if sum(budgets.values()) > c.max_storage:
+            log.warning("the collections in feeds.txt add up to more than MAX_STORAGE_GB; "
+                        "MAX_STORAGE_GB still limits the total")
+        used, coll_of = {}, {}
+        for t in ours:
+            row = self.db.get(t["hash"]) or {}
+            coll = self._source_coll.get(row.get("source") or "")
+            if coll:
+                coll_of[t["hash"]] = coll
+                used[coll] = used.get(coll, 0) + alloc_size(t)
+        return budgets, used, coll_of
 
     def mirror_candidates(self, present: set[str], listed: set[str],
                           copies: dict[str, int]) -> list[dict]:
@@ -636,26 +723,72 @@ class Allocator:
         torrents (including unknown counts, -1) never qualify."""
         return t.get("progress", 0) >= 1 and t.get("num_complete", -1) >= self.cfg.prune_seeders
 
-    def make_room(self, cand: dict, needed: int, ours: list[dict]) -> list[dict]:
-        """PRUNE_WELL_SEEDED: remove well-seeded finished torrents so a rarer one
-        fits. All or nothing."""
+    def _evictable(self, t: dict) -> bool:
+        """May the allocator ever delete this torrent? Never a pinned one
+        (keep tag or `keep ` line), a seed kit, one you put in its category by
+        hand, or one it pinned in IPFS."""
+        if self._pinned(t) or t.get("name") in self._kits:
+            return False
+        row = self.db.get(t["hash"]) or {}
+        if row.get("source") == "qbittorrent":
+            return False
+        return t["hash"].lower() not in self.rare.pins()
+
+    def _confirmed_well_seeded(self, t: dict) -> bool:
+        """Well seeded, and a tracker that works now says so (checked at most
+        an hour ago). A dead tracker's last count is never enough."""
+        if not self._well_seeded(t):
+            return False
+        s = self.rare.swarm(t, max_age=3600)
+        return bool(s and s.get("trackers_working")
+                    and (s.get("tracker_seeds") or 0) >= self.cfg.prune_seeders)
+
+    def make_room(self, cand: dict, needed: int, ours: list[dict],
+                  scope: set[str] | None = None) -> list[dict]:
+        """PRUNE_WELL_SEEDED: remove well-seeded finished torrents so a dying
+        one (1 to PRUNE_FOR_SEEDERS seeders) fits. All or nothing. With
+        `scope`, only torrents whose hash is in it (its own collection)."""
+        c = self.cfg
         cand_seeds = cand["seeders"]
-        if cand_seeds is None or cand_seeds >= self.cfg.prune_seeders:
+        if (cand_seeds is None or not 1 <= cand_seeds <= c.prune_for
+                or cand_seeds >= c.prune_seeders):
             return []
-        victims = sorted((t for t in ours if not self._pinned(t) and self._well_seeded(t)
-                          and t["num_complete"] > cand_seeds),
+        victims = sorted((t for t in ours if (scope is None or t["hash"] in scope)
+                          and self._well_seeded(t) and t["num_complete"] > cand_seeds
+                          and self._evictable(t)),
                          key=lambda t: -t["num_complete"])
         chosen, freed = [], 0
         for t in victims:
             if freed >= needed:
                 break
+            if not self._confirmed_well_seeded(t):
+                continue
             chosen.append(t)
             freed += alloc_size(t)
         if freed < needed:
             return []
-        self.remove(chosen, reason="make room",
-                    detail=f"for {cand['name']} ({cand_seeds} seeders)")
+        detail = f"for {cand['name']} ({cand_seeds} seeders)"
+        if c.prune_mode == "dry-run":
+            self.would_remove(chosen, "make room", detail)
+            return []
+        self.remove(chosen, reason="make room", detail=detail)
         return chosen
+
+    def would_remove(self, torrents: list[dict], reason: str, detail: str) -> None:
+        """PRUNE_WELL_SEEDED=dry-run: log what rotation would remove, at most
+        once a day for each torrent."""
+        for t in torrents:
+            ih = t["hash"].lower()
+            if t["name"] not in self._would:
+                self._would.append(t["name"])
+            last = self.db.get_kv(f"would_evict:{ih}")
+            if last and self.now() - last < 86400:
+                continue
+            self.db.set_kv(f"would_evict:{ih}", self.now())
+            self.db.event(ih, "would-evict", f"{reason} {detail}; {t.get('num_complete')} seeders "
+                                             f"in swarm, {_fmt_size(alloc_size(t))} (dry run)")
+            log.info("dry run: would remove %s (%s seeders in swarm, %s) %s", t["name"],
+                     t.get("num_complete"), _fmt_size(alloc_size(t)), detail)
 
     def handle_over_quota(self, ours: list[dict]) -> list[str]:
         """What to do when the allocated total is above MAX_STORAGE_GB.
@@ -679,10 +812,12 @@ class Allocator:
             log.warning("%s over MAX_STORAGE_GB; OVER_QUOTA_ACTION=none, so nothing is changed",
                         _fmt_size(excess))
             return []
-        # unfinished torrents first; with "remove", then finished well-seeded ones
-        tiers = [[t for t in active if not self._pinned(t) and t.get("progress", 0) < 1]]
+        # unfinished torrents first; with "remove", then finished well-seeded ones.
+        # "remove" deletes files, so it spares everything _evictable() spares.
+        spare = self._pinned if c.over_quota == "stop" else (lambda t: not self._evictable(t))
+        tiers = [[t for t in active if not spare(t) and t.get("progress", 0) < 1]]
         if c.over_quota == "remove":
-            tiers.append([t for t in active if not self._pinned(t) and self._well_seeded(t)])
+            tiers.append([t for t in active if not spare(t) and self._confirmed_well_seeded(t)])
         chosen, freed = [], 0
         for tier in tiers:
             if freed >= excess:
@@ -787,8 +922,11 @@ class Allocator:
         for t in torrents:
             self.db.set_status(t["hash"], "removed", detail or reason,
                                removed_at=self.now(), removed_reason=reason)
-            log.info("removed %s (%s seeders in swarm): %s", t["name"], t.get("num_complete"),
-                     detail or reason)
+            self.db.event(t["hash"].lower(), "evicted",
+                          f"{reason}{': ' + detail if detail and detail != reason else ''}; "
+                          f"{t.get('num_complete')} seeders in swarm, {_fmt_size(alloc_size(t))}")
+            log.info("removed %s (%s seeders in swarm, %s): %s", t["name"], t.get("num_complete"),
+                     _fmt_size(alloc_size(t)), detail or reason)
 
 
 def verify_kit(folder: str, manifest_sha256: str | None) -> str | None:
@@ -923,9 +1061,11 @@ def cli(cfg: Config, args: list[str]) -> int:
         for status, s in sorted(db.summary().items()):
             print(f"{status:12} {s['count']:6}  {_fmt_size(s['bytes'])}")
     elif cmd == "list":
+        rare_pins = db.get_kv("rare_pins", {}) or {}
         for r in db.all(args[1] if len(args) > 1 else None):
             seeds = "?" if r["seeders"] is None else r["seeders"]
             pin = " keep" if r["keep"] else ""
+            pin += " ipfs" if r["infohash"] in rare_pins else ""
             why = f"  ({r['removed_reason'] or r['hold']})" if r["removed_reason"] or r["hold"] else ""
             print(f"{r['infohash']}  {r['status']:11} {_fmt_size(r['size']):>10}  "
                   f"{seeds!s:>4} seeders{pin}  {r['name']}{why}")
@@ -976,6 +1116,38 @@ def cli(cfg: Config, args: list[str]) -> int:
                 fails = p.get("fails") or 0
                 print(f"{'':16} last try failed: {p['error']}"
                       + (f" ({fails} times in a row, so it's tried less often)" if fails > 1 else ""))
+    elif cmd == "evictions":
+        n = int(args[1]) if len(args) > 1 else 30
+        rows = db.events(n, kinds=("evicted", "would-evict"))
+        if not rows:
+            print("nothing removed to make room or for the quota yet"
+                  + (" (PRUNE_WELL_SEEDED=dry-run)" if cfg.prune_mode == "dry-run" else ""))
+        for e in reversed(rows):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"]))
+            what = "would remove" if e["event"] == "would-evict" else "removed"
+            print(f"{when}  {what:12} {e['name'] or e['infohash']}  {e['detail'] or ''}")
+    elif cmd == "collections":
+        lines, colls = sources.read_feeds(cfg.feeds_file)
+        if not colls:
+            print("no collections in feeds.txt: every source shares MAX_STORAGE_GB")
+            return 0
+        source_coll = {sources.source_key(f.line): f.collection for f in lines if f.collection}
+        used, count = {}, {}
+        for r in db.all():
+            coll = source_coll.get(r["source"] or "")
+            if coll and r["status"] in IN_CLIENT:
+                used[coll] = used.get(coll, 0) + (r["size"] or 0)
+                count[coll] = count.get(coll, 0) + 1
+        for name, coll in colls.items():
+            budget = coll.budget(cfg.max_storage)
+            n_lines = sum(1 for f in lines if f.collection == name)
+            print(f"{name:16} {_fmt_size(used.get(name, 0)) if used.get(name) else '0':>10} of "
+                  f"{_fmt_size(budget):>10} ({coll.size}), {count.get(name, 0)} torrent(s), "
+                  f"{n_lines} source line(s)")
+        free_lines = sum(1 for f in lines if not f.collection)
+        if free_lines:
+            print(f"{'(none)':16} {free_lines} source line(s) above the first collection: "
+                  "limited by MAX_STORAGE_GB only")
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")

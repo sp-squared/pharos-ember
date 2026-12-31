@@ -51,6 +51,15 @@ class FakeQbit:
             t = self.items[h]
             t["state"] = "stalledUP" if t["progress"] >= 1 else "downloading"
 
+    def trackers(self, h):
+        """One working tracker reporting the swarm's seeders, plus the DHT row;
+        tests override a torrent's rows in self.tracker_rows."""
+        if h in getattr(self, "tracker_rows", {}):
+            return self.tracker_rows[h]
+        seeds = self.items[h].get("num_complete", -1)
+        return [{"url": "udp://tracker.example:1337/announce", "status": 2, "num_seeds": seeds},
+                {"url": "** [DHT] **", "status": 2, "num_seeds": 0, "num_leeches": 0}]
+
     def by_name(self, name):
         return next(t for t in self.items.values() if t["name"] == name)
 
@@ -233,7 +242,7 @@ def test_prune_well_seeded_for_rarer_is_opt_in(tmp_path):
     qb.finish("big-popular", swarm_seeds=30)
     rare_hash = add_to_feed(alloc, "rare-new", 3)
     old = alloc.seeders
-    alloc.seeders = lambda ih, tr: 0 if ih == rare_hash else old(ih, tr)
+    alloc.seeders = lambda ih, tr: 1 if ih == rare_hash else old(ih, tr)
     summary = alloc.run_once()
     assert summary["pruned"] == ["big-popular"] and summary["added"] == ["rare-new"]
     row = alloc.db.get(next(h for h, r in [(r["infohash"], r) for r in alloc.db.all()]
