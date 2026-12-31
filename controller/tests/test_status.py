@@ -47,7 +47,8 @@ def test_cycle_writes_status_file(tmp_path):
     assert rare["seeders_at_pickup"] == 1 and rare["seeders_now"] == 2 and rare["connected"] == 3
     assert [r["name"] for r in s["rescues"]] == ["rare"]          # 6 seeders is no rescue
     assert s["swarm"]["seeds"] == 1 and s["swarm"]["leechers"] == 2 and s["swarm"]["up"] == 5000
-    assert s["last_run"]["added"]["count"] == 0
+    assert s["last_run"]["added"]["count"] == 0 and s["last_run"]["disk_low"] is None
+    assert st["disk_floor"] == alloc.cfg.disk_floor
     assert oct(os.stat(alloc.cfg.status_file).st_mode & 0o777) == "0o644"
 
 

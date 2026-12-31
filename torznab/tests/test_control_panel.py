@@ -402,6 +402,32 @@ def test_disk_and_quota_alerts(tmp_path):
     assert [a.title for a in m.round()] == ["Pharos Ember: storage quota nearly full"]
 
 
+def test_disk_floor_alert_from_the_controller(tmp_path):
+    snap = {"storage": {}, "last_run": {"disk_low": "library folder 8.00 GB free; floor 10.00 GB"}}
+    m, state, _ = monitor(tmp_path, snap=snap)
+    got = m.round()
+    assert [a.title for a in got] == ["Pharos Ember: downloads stopped: disk nearly full"]
+    assert "8.00 GB free" in got[0].message and got[0].urgent
+    assert m.round() == []
+    state["snap"] = {"storage": {}, "last_run": {"disk_low": None}}
+    m.round()
+    state["snap"] = snap
+    assert len(m.round()) == 1                    # a new time under the floor is a new alert
+
+
+def test_status_page_shows_the_disk_floor(site):
+    base, node = site
+    import json as _json
+    path = node.settings.status_file
+    data = _json.loads(open(path).read())
+    data["storage"]["disk_floor"] = 10 * GB
+    data["last_run"]["disk_low"] = "library folder 8.00 GB free; floor 10.00 GB"
+    open(path, "w").write(_json.dumps(data))
+    _, _, body = get(base + "/status")
+    assert b"Downloads stopped at the disk floor (library folder 8.00 GB free" in body
+    assert b"stops downloads under 10.0 GB" in body
+
+
 def test_events_can_be_turned_off(tmp_path):
     m, state, _ = monitor(tmp_path, env={"ALERT_EVENTS": "rescue", "ALERT_DISK_FREE_GB": "500"},
                           vpn={"state": "down"}, disk=(10 * GB, 100 * GB))

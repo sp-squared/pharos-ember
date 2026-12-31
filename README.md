@@ -401,8 +401,8 @@ while it still holds):
 - **rescue:** a torrent finished downloading here that had at most
   `ALERT_RESCUE_SEEDERS` (1) seeders when the node picked it up;
 - **disk:** the drive has less than `ALERT_DISK_FREE_GB` free (default twice
-  `MIN_FREE_GB`), or `ALERT_QUOTA_PERCENT` (95) of `MAX_STORAGE_GB` is
-  allocated;
+  `MIN_FREE_GB`), the controller stopped downloads at `DISK_FLOOR_GB`, or
+  `ALERT_QUOTA_PERCENT` (95) of `MAX_STORAGE_GB` is allocated;
 - **vpn:** Gluetun says the tunnel is down, or doesn't answer, on
   `ALERT_VPN_CHECKS` (3) checks in a row, one a minute; a second alert says
   when it is back.
