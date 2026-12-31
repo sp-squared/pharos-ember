@@ -255,6 +255,25 @@ A pinned line reads `image: name:tag@sha256:digest`. Docker uses the digest;
 the tag is there so a person can read it. If the two ever disagree, the
 digest wins.
 
+### Weekly update check
+
+Every Friday evening (Pacific time), GitHub's Dependabot looks for new
+versions of these images and opens one pull request per image, with the new
+tag and digest (settings in `.github/dependabot.yml`). Nothing changes on a
+node until you merge a pull request and pull it, as below. Before merging,
+read the release notes linked in the pull request; for qBittorrent, check
+that the new tag still follows the `version_libtorrent-lsNN` pattern.
+
+After merging, on the node:
+
+```powershell
+git pull
+docker compose pull
+docker compose up -d
+```
+
+(Use `docker compose build --pull` first when the Python base changed.)
+
 ### Updating one image
 
 1. Read the project's release notes for the new version, and pick a version
