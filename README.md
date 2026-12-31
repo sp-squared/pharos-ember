@@ -29,7 +29,7 @@ pharos-ember/
 ├── peers.txt                 other Pharos Ember nodes this node reads (node sharing)
 ├── exit-node/                optional Tailscale exit node through its own VPN tunnel (see exit-node/README.md)
 ├── gluetun/                  VPN layer: keys, port forwarding, port-sync, optional Tailscale (see gluetun/NOTES.md)
-├── qbittorrent/              one-time setup script for qBittorrent (see qbittorrent/README.md)
+├── qbittorrent/              WebUI login at start, optional setup script (see qbittorrent/README.md)
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
 ├── torznab/                  Torznab indexer for Prowlarr over open catalogs (see torznab/README.md)
 ├── seed-kits/                kits of open works this node builds and seeds itself (see seed-kits/README.md)
@@ -50,6 +50,8 @@ pharos-ember/
     ├── publish.py            publishes the manifest over IPFS (IPNS) with FEDERATION_PUBLISH
     ├── kubo.py               Kubo (IPFS) RPC API client
     ├── peers.py              reads the manifests of the nodes in peers.txt
+    ├── archival.py           qBittorrent's archival settings, applied at every start
+    ├── doctor.py             `python app.py check`: VPN, qBittorrent, Kubo and Kiwix in one pass
     └── tests/                unit tests (pytest)
 ```
 
@@ -203,35 +205,27 @@ use your VPN from anywhere. It's a separate Compose project with its own
 `.env`, needs a second WireGuard key (never the node's) and an approval in
 the Tailscale admin console. See `exit-node/README.md`.
 
-### 2. Start qBittorrent first and set it up
-
-```bash
-docker compose up -d gluetun qbittorrent
-python3 qbittorrent/setup_qbittorrent.py --env-file .env --check   # shows what it will change
-python3 qbittorrent/setup_qbittorrent.py --env-file .env
-```
-
-(On Windows use `py` instead of `python3`.) The script reads the temporary
-password that qBittorrent prints on first start, replaces it with
-`QBIT_USER`/`QBIT_PASS` from `.env`, creates the `archive-seed` category and
-turns off every share limit. Details are in `qbittorrent/README.md`.
-
-To do the password by hand instead: `docker logs alexandria-p2p` shows the
-temporary password; sign in at http://localhost:8080, go to **Tools → Options
-→ WebUI → Authentication**, and set the password from `.env`.
-
-qBittorrent blocks an address for a while after several wrong logins, so if
-the controller logs `login failed`, fix `.env` and run
-`docker compose up -d archive-controller` again, and don't let it retry with
-a wrong password for long.
-
-### 3. Start everything
+### 2. Start everything
 
 ```bash
 docker compose up -d --build
 docker compose ps
 docker logs -f alexandria-controller
 ```
+
+That's the whole setup. Before qBittorrent starts, its container writes
+`QBIT_USER`/`QBIT_PASS` from `.env` into qBittorrent's settings
+(`qbittorrent/webui_login.py`), so it never starts with a temporary password.
+When the controller starts it applies the rest: the `archive-seed` category,
+no share limits, unfinished files in `incomplete/`, and the speed limits
+from `.env`. Both run on every start and change nothing that is already
+right, so `docker compose up -d` is safe to run again at any time. To change
+the WebUI password, change `QBIT_PASS` in `.env` and run
+`docker compose up -d`: qBittorrent is recreated with the new one.
+
+`feeds.txt` starts with three small books (about 620 MB together, see
+[feeds.txt](#feedstxt)), so the first downloads finish within minutes and
+open in the Kiwix reader at http://localhost:8081.
 
 The controller logs each torrent it adds with its size and seeder count, and
 a summary line each cycle, such as "37 item(s) on the node, 2 of them Kiwix
@@ -246,6 +240,40 @@ docker exec alexandria-controller python app.py status
 docker exec alexandria-controller python app.py list
 docker exec alexandria-controller python app.py events 30
 ```
+
+`qbittorrent/setup_qbittorrent.py` still works for a qBittorrent outside this
+stack, or to see qBittorrent's settings with `--check` (`qbittorrent/README.md`).
+
+### 3. Check the node
+
+```bash
+docker compose exec archive-controller python app.py check
+```
+
+One pass over everything, changing nothing. Each line says PASS, WARN or
+FAIL, with what to do about a failure:
+
+- **VPN:** the tunnel (`tun0`) is up in the network the controller shares
+  with qBittorrent and Kubo, traffic leaves through it (it shows the public
+  IP), qBittorrent is bound to it, and trackers see that same address.
+- **qBittorrent:** the login from `.env` works, and the category and
+  archival settings are in place.
+- **IPFS (Kubo):** the RPC API answers, with its version, peer ID and peers.
+- **Kiwix reader:** the reader is alive, kiwix-serve answers, and it serves
+  the same ZIM books that are finished on disk (or reloads within a minute).
+
+To also check that the node's traffic never uses your own IP, give it your
+public IP from outside the containers. In PowerShell:
+
+```powershell
+$myip = (Invoke-RestMethod https://api.ipify.org)
+docker compose exec archive-controller python app.py check --home-ip $myip
+```
+
+On Linux: ``docker compose exec archive-controller python app.py check --home-ip "$(curl -s https://api.ipify.org)"``.
+The exit code is 1 when anything failed, so it also fits a script or a
+cron job. `gluetun/verify-vpn.sh` goes further: it cuts the tunnel on purpose
+to test the kill switch.
 
 ## Node manifest (sharing with other nodes)
 
@@ -601,9 +629,13 @@ port forwarding. With Proton VPN, check `docker logs alexandria-port-sync`
 for the forwarded port, and see `gluetun/NOTES.md`.
 
 **qBittorrent says "Unauthorized" or the controller logs `login failed`.**
-qBittorrent bans an address for a while after several wrong logins. Fix
-`QBIT_USER`/`QBIT_PASS` in `.env`, wait a few minutes, then run
-`docker compose up -d archive-controller`.
+The login comes from `QBIT_USER`/`QBIT_PASS` in `.env` and is written when
+qBittorrent starts; `docker logs alexandria-p2p` shows a line starting
+`[pharos-ember] webui login`. If you changed the password in the WebUI by
+hand, `.env` wins at the next start. Run
+`docker compose up -d --force-recreate qbittorrent archive-controller`.
+qBittorrent also bans an address for a while after several wrong logins, so
+if it still refuses, wait a few minutes first.
 
 **Shell scripts fail with `\r` or `not found` errors on Windows.** The repo
 keeps `.sh` files with Linux line endings (`.gitattributes`). If you copied
@@ -623,7 +655,19 @@ One source per line; `#` starts a comment; `keep ` in front pins a line.
 | `ia:<identifier>` | one Internet Archive item's torrent |
 | `ia-search:<query>` | Internet Archive items matching an advanced-search query (`IA_SEARCH_ROWS`, default 50) |
 
-The example file seeds English ZIMs from the Kiwix catalog and Project
+The example file starts with three small, pinned starter books, so a new
+node has something to read within minutes. Each line asks the Kiwix catalog
+for the newest version of one book by its name:
+
+| Book | Size (Dec 2026) | License |
+|---|---|---|
+| Project Gutenberg, Language and literature (`gutenberg_en_lcc-p`) | 41 MB | public domain |
+| Project Gutenberg, Law (`gutenberg_en_lcc-k`) | 218 MB | public domain |
+| Wikipedia, top 100 articles with pictures (`wikipedia_en_100`) | 365 MB | CC BY-SA 4.0 |
+
+Pinned books are never removed, also once a newer version comes out, so
+take `keep` off those lines (or delete them) when you no longer want them.
+After them it seeds English ZIMs from the Kiwix catalog and Project
 Gutenberg texts from the Internet Archive. Change `feeds.txt` at any time;
 the controller reads it each cycle.
 
@@ -673,6 +717,7 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `OVER_QUOTA_ACTION` | stop | over the quota: `stop` unfinished torrents, `remove` them (and well-seeded finished ones), or `none` |
 | `TORZNAB_API_KEY` | | key Prowlarr uses for the indexer (required) |
 | `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine (opens the search page to your LAN too) |
+| `QBIT_USER`, `QBIT_PASS` | admin, (required) | qBittorrent's WebUI login, set when qBittorrent starts; 6+ characters |
 | `QBIT_DOWNLOAD_LIMIT`, `QBIT_UPLOAD_LIMIT` | 0 | speed limits; 0 = none (see Bandwidth limits) |
 | `QBIT_ALT_DOWNLOAD_LIMIT`, `QBIT_ALT_UPLOAD_LIMIT` | 0 | slower limits for busy hours |
 | `QBIT_ALT_SCHEDULE`, `QBIT_ALT_DAYS` | empty, every_day | when the slower limits apply, e.g. `17:00-23:00` |
@@ -683,9 +728,11 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `IPFS_GATEWAY_BIND` | 127.0.0.1 | same for the IPFS gateway (Kubo's API always stays on 127.0.0.1) |
 | `IPFS_MAX_MEMORY`, `IPFS_GOMEMLIMIT` | 512MB, 900MiB | Kubo's memory for peer connections, and its overall soft limit (the container has 1 GB) |
 
-The controller also sets a few qBittorrent options at start (unfinished files
-in `incomplete/`, space claimed up front, no limit on seeding torrents, share
-limits off, and the speed limits above). Set `CONFIGURE_QBIT=false` on the controller to stop that.
+The controller also sets qBittorrent's archival options at start
+(`controller/archival.py`: unfinished files in `incomplete/`, space claimed
+up front, no limit on seeding torrents, share limits off on every torrent in
+its category, DHT/PeX on, UPnP off, and the speed limits above). Set
+`CONFIGURE_QBIT=false` on the controller to stop that.
 
 ## Running the tests
 

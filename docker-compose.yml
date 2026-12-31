@@ -13,6 +13,11 @@
 # .env sets COMPOSE_FILE, so `docker compose up -d` also loads
 # gluetun/docker-compose.gluetun.yml (VPN keys, port forwarding, port-sync).
 #
+# One command: `docker compose up -d`. qBittorrent's login comes from .env
+# and the controller applies the rest of its settings, so there is no setup
+# script to run. Check the whole node with:
+#   docker compose exec archive-controller python app.py check
+#
 # No VPN account yet? Test without one:
 #   docker compose -f docker-compose.yml -f docker-compose.novpn.yml up -d
 
@@ -66,12 +71,21 @@ services:
       - TZ=${TZ:-America/Los_Angeles}
       - WEBUI_PORT=8080
       - TORRENTING_PORT=${TORRENT_PORT:-6881}
+      # the WebUI login, written into qBittorrent's settings before it starts
+      # (and a change here recreates the container, so a new password applies)
+      - QBIT_USER=${QBIT_USER:-admin}
+      - QBIT_PASS=${QBIT_PASS:-}
+    # First the login from .env (qbittorrent/webui_login.py: changes nothing
+    # when it's already set, never blocks the start), then the image's own init.
+    # The controller applies the rest of the settings when it starts.
+    entrypoint: ["/bin/sh", "-c", "python3 /pharos/webui_login.py; exec /init"]
     volumes:
       # qBittorrent's own settings live in a Docker volume: on a Windows folder
       # mount its lock file goes stale and it loops on "LocalPeer: failed to
       # connect to server". Torrents and books stay in DATA_DIR.
       - qbit-config:/config
       - ${DATA_DIR:?set DATA_DIR in .env}/library:/downloads
+      - ./qbittorrent/webui_login.py:/pharos/webui_login.py:ro
     healthcheck:
       test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
       interval: 15s
@@ -147,6 +161,7 @@ services:
       - controller-data:/data
       - ./feeds.txt:/config/feeds.txt:ro
       - ./peers.txt:/config/peers.txt:ro
+      - reader-status:/reader-status:ro          # the Kiwix reader's state, for `python app.py check`
     deploy:
       resources:
         limits:
@@ -162,6 +177,7 @@ services:
     volumes:
       - ${DATA_DIR}/library:/data:ro
       - ./kiwix/reader.sh:/reader.sh:ro
+      - reader-status:/status                    # what it serves, read by `python app.py check`
     # Serves every finished book in library/complete and restarts kiwix-serve
     # when books are added or removed. Partial downloads stay in incomplete/,
     # so the reader never sees them. (kiwix-serve 4.0 no longer reads the old
@@ -170,6 +186,7 @@ services:
     environment:
       - ZIM_DIR=/data/complete
       - CHECK_SECONDS=60
+      - STATUS_FILE=/status/reader.status
     ports:
       - "${READER_BIND:-127.0.0.1}:8081:8080"
     deploy:
@@ -248,3 +265,4 @@ volumes:
   qbit-config:
   controller-data:
   torznab-data:
+  reader-status:
