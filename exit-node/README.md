@@ -160,6 +160,11 @@ its weekly run.
   `docker compose up -d --force-recreate`.
 - **home-exit doesn't show under Exit node on the phone:** it isn't
   approved yet (step 5).
+- **`ts-exit` logs `netstack: could not connect to local backend server at
+  [2a04:…]:443 … network is unreachable`:** a device using the exit node
+  tried an IPv6 address. The tunnel carries IPv4 only (the WireGuard config
+  is IPv4), so those connections fail and the device falls back to IPv4.
+  It's harmless, and nothing leaks over IPv6.
 
 ## Already running an exit node from another folder?
 
