@@ -1,0 +1,121 @@
+# Runs every test suite on each pull request and on pushes to main.
+# Nothing here needs a secret, a VPN or Docker images: the tests use local
+# fakes, and the Compose check only reads the files.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# PR jobs get a read-only token and no secrets (never use pull_request_target).
+permissions:
+  contents: read
+
+# A new push to the same pull request cancels the older run.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"   # matches the controller and torznab Dockerfiles
+  KUBO_VERSION: v0.43.2    # the version seed-kits' CID test was checked against
+  KUBO_SHA512: ff9c6ad1220d1eab0eb77b891c02ef986199a730f4ee0b801fc71713c47a799fa98f25d591f628d79427abc26cf7391d78e38ac5424df031b58833436c7eae94
+
+jobs:
+  python:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [controller, torznab, qbittorrent, seed-kits]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            controller/requirements.txt
+            torznab/requirements.txt
+            .github/requirements-test.txt
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r controller/requirements.txt -r torznab/requirements.txt \
+                      -r .github/requirements-test.txt
+
+      - name: Start Kubo (offline) for the IPFS pin test
+        if: matrix.suite == 'seed-kits'
+        run: |
+          url="https://github.com/ipfs/kubo/releases/download/${KUBO_VERSION}/kubo_${KUBO_VERSION}_linux-amd64.tar.gz"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/kubo.tgz" "$url"
+          echo "${KUBO_SHA512}  $RUNNER_TEMP/kubo.tgz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/kubo.tgz" -C "$RUNNER_TEMP"
+          export IPFS_PATH="$RUNNER_TEMP/ipfs-repo"
+          "$RUNNER_TEMP/kubo/ipfs" init --profile test > /dev/null
+          "$RUNNER_TEMP/kubo/ipfs" config Addresses.API /ip4/127.0.0.1/tcp/5001
+          nohup "$RUNNER_TEMP/kubo/ipfs" daemon --offline > "$RUNNER_TEMP/kubo.log" 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf -X POST http://127.0.0.1:5001/api/v0/id > /dev/null && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/kubo.log"
+          exit 1
+
+      - name: Run tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            controller)  cd controller && python -m pytest -q -rs ;;
+            torznab)     cd torznab && python -m pytest -q -rs ;;
+            qbittorrent) python -m unittest discover -s qbittorrent/tests -v ;;
+            seed-kits)   SEEDKIT_LIBTORRENT=1 SEEDKIT_KUBO=http://127.0.0.1:5001 \
+                           python -m pytest seed-kits/tests -q -rs ;;
+          esac
+
+  config:
+    name: compose and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check every Compose file combination
+        # Placeholders only satisfy the required variables; nothing is started.
+        run: |
+          cat > "$RUNNER_TEMP/ci.env" <<'VARS'
+          QBIT_PASS=ci-placeholder
+          TORZNAB_API_KEY=ci-placeholder
+          TS_AUTHKEY=ci-placeholder
+          VPN_SERVICE_PROVIDER=custom
+          WIREGUARD_ADDRESSES=10.0.0.2/32
+          WIREGUARD_PRIVATE_KEY=ci-placeholder
+          VARS
+          check() {
+            echo "docker compose $*"
+            docker compose --env-file .env.example --env-file "$RUNNER_TEMP/ci.env" "$@" config -q
+          }
+          check -f docker-compose.yml
+          check -f docker-compose.yml -f docker-compose.novpn.yml
+          check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml
+          check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
+                -f gluetun/tailscale/docker-compose.tailscale.yml
+
+      - name: Check shell script syntax
+        run: |
+          fail=0
+          for f in $(git ls-files '*.sh'); do
+            if sh -n "$f"; then echo "ok    $f"; else echo "FAIL  $f"; fail=1; fi
+          done
+          exit $fail
