@@ -57,7 +57,9 @@ pharos-ember/
     ├── manifest.py           node-manifest.json: what this node shares, for other nodes
     ├── publish.py            publishes the manifest over IPFS (IPNS) with FEDERATION_PUBLISH
     ├── kubo.py               Kubo (IPFS) RPC API client
-    ├── peers.py              reads the manifests of the nodes in peers.txt
+    ├── peers.py              reads the manifests of the nodes in peers.txt (and, opt-in, their friends)
+    ├── alerts.py             rescue alerts over IPFS PubSub (opt-in)
+    ├── content.py            content keys, so the same files aren't downloaded twice
     ├── archival.py           qBittorrent's archival settings, applied at every start
     ├── doctor.py             `python app.py check`: VPN, qBittorrent, Kubo and Kiwix in one pass
     └── tests/                unit tests (pytest)
@@ -420,8 +422,89 @@ kit's definition is in `seed-kits/` (as `alexandria-seed-v1` is),
 `seedkit.py ipfs --kit seed-kits/<kit>.json --env-file .env` pins it by
 reference, without a second copy.
 
-Peers find each other only through `peers.txt`: there is no public directory
-and no automatic discovery, so only nodes you list are read.
+Peers find each other through `peers.txt`: there is no public directory, so
+only nodes you list are read, unless you turn on friends of friends below.
+
+### Friends of friends (opt-in)
+
+Two settings, both off by default, let nodes find the nodes their peers read:
+
+- `FEDERATION_GOSSIP_SHARE=true`: your manifest also lists the IPNS addresses
+  of the nodes in your `peers.txt` that you read within `PEER_STALE_DAYS`.
+  Only addresses: never the names you gave them, never nodes you only found
+  through others. Add `private` after the trust word on a line in
+  `peers.txt` to keep that node out of the list. Turning this on shows anyone
+  who reads your manifest which nodes you read.
+- `FEDERATION_GOSSIP=true`: your node also reads the nodes that your peers
+  share, up to `FEDERATION_GOSSIP_DEPTH` hops past `peers.txt` (1, the
+  default, means friends of friends; 3 at most), at most
+  `FEDERATION_GOSSIP_MAX_PEERS` (20) in all and `FEDERATION_GOSSIP_PER_PEER`
+  (10) from any one peer's list. They are read under the same limits as your
+  own peers (size, `PEER_READS_PER_CYCLE`, back-off, `PEER_MAX_TOTAL_ITEMS`),
+  after them.
+
+A node found this way is always `coverage`, whatever its sharer calls it: its
+list only changes the order in which your node adds works from its own
+`feeds.txt`, and it can never make your node download anything. `mirror`
+stays something you grant by hand in `peers.txt`. Found nodes show in
+`python app.py peers` with "found through <name>", and are forgotten once no
+peer shares them (or when you turn `FEDERATION_GOSSIP` off). A node you also
+list in `peers.txt` keeps the trust you gave it.
+
+A peer could share made-up nodes that claim to hold works, so those works
+look better covered and wait behind others. The per-peer and total caps keep
+that small, and it only changes the order.
+
+### Rescue alerts (opt-in)
+
+With `FEDERATION_ALERTS=true`, nodes tell each other in real time when a work
+is down to its last seeder, over IPFS PubSub (topic `pharos-ember/rescue/1`):
+
+- **Sending** (also needs `FEDERATION_PUBLISH=true`): when qBittorrent's
+  tracker count for one of your torrents says one seeder is left (usually
+  your node, once it has finished it), the controller sends one alert, signed
+  with the node's `pharos-ember-node` key, then at most one per
+  `FEDERATION_ALERT_REPEAT_HOURS` (24), and at most 10 per cycle. An alert
+  holds what your manifest already shows about the work (infohashes, size,
+  kind), how many seeders are left and when. No names or paths.
+- **Receiving**: the controller keeps a PubSub subscription open. It keeps an
+  alert only when it comes from a node it reads (listed or found), the
+  signature matches that node's address, the alert is less than a day old,
+  and that node sent fewer than `FEDERATION_ALERT_MAX_PER_HOUR` (20) in the
+  last hour.
+- **What an alert does**: for `FEDERATION_ALERT_DAYS` (3) the work is added
+  before anything else in your own `feeds.txt` except pinned works, and if a
+  `mirror` peer holds it, before its other imports, still inside
+  `PEER_IMPORT_MAX_GB` and `PEER_IMPORT_MAX_PER_CYCLE`. An alert can't make
+  your node download a work that neither your feeds nor a mirror peer list,
+  and it never removes anything. An alert about a work your node could add
+  starts the next cycle early, at most every `ALERT_MIN_CYCLE_SECONDS` (600).
+
+Kubo's PubSub is experimental and off by default in the pinned version
+(v0.43.2, `Pubsub.Enabled`); `ipfs/init.sh` turns it on with
+`FEDERATION_ALERTS=true` and off again without it, so run
+`docker compose up -d` after changing it. PubSub messages are visible to
+anyone on the topic and come from the VPN's address, like the IPNS record.
+`docker exec alexandria-controller python app.py alerts` shows what came in
+and what your node sent.
+
+### Not downloading the same files twice
+
+Two feeds (or a feed and a mirror peer) can offer the same ZIM in two
+torrents with different infohashes: another name, piece size or set of
+small extra files changes the hash. Before it adds a torrent, the controller
+checks the files inside it against what it already holds, by keys that only
+match identical bytes: a file's BitTorrent v2 "pieces root", a v1 file's own
+piece hashes (when the file starts and ends on piece boundaries), the v2
+infohash, and a seed kit's IPFS CID. When every file of 1 MiB or more is
+already on the node under another torrent, the new one is skipped, and the
+events log says which torrent already holds it. Smaller files (an Internet
+Archive item's metadata, a README) don't count; a file with no such key
+never matches, so when in doubt the torrent is downloaded as before. Keys
+come from the `.torrent` files the controller fetches, and for magnets from
+qBittorrent's export once the metadata is in. The same torrent listed twice
+in `feeds.txt` is one candidate (pinned if either line pins it).
+`CONTENT_DEDUP=false` turns the check off.
 
 ## Homelab app stores
 
@@ -829,6 +912,12 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `ALERT_EVENTS` | rescue,disk,vpn | which alerts to raise |
 | `ALERT_RESCUE_SEEDERS`, `ALERT_DISK_FREE_GB`, `ALERT_QUOTA_PERCENT`, `ALERT_VPN_CHECKS`, `ALERT_REPEAT_HOURS` | 1, 2 × `MIN_FREE_GB`, 95, 3, 24 | when each alert fires and repeats |
 | `IPFS_MAX_MEMORY`, `IPFS_GOMEMLIMIT` | 512MB, 900MiB | Kubo's memory for peer connections, and its overall soft limit (the container has 1 GB) |
+| `FEDERATION_GOSSIP_SHARE`, `FEDERATION_GOSSIP` | false | share your peers' addresses / read the nodes your peers share (see Friends of friends) |
+| `FEDERATION_GOSSIP_DEPTH`, `_MAX_PEERS`, `_PER_PEER` | 1, 20, 10 | how far, how many in all, how many from one peer |
+| `FEDERATION_ALERTS` | false | rescue alerts over IPFS PubSub; also turns on Kubo's PubSub (see Rescue alerts) |
+| `FEDERATION_ALERT_REPEAT_HOURS`, `_MAX_PER_HOUR`, `_DAYS` | 24, 20, 3 | how often one work is alerted, alerts kept per node per hour, how long an alert counts |
+| `ALERT_MIN_CYCLE_SECONDS` | 600 | an alert can start a cycle early, at most this often |
+| `CONTENT_DEDUP` | true | skip torrents whose files are already on the node under another infohash |
 
 The controller also sets qBittorrent's archival options at start
 (`controller/archival.py`: unfinished files in `incomplete/`, space claimed
@@ -840,8 +929,8 @@ its category, DHT/PeX on, UPnP off, and the speed limits above). Set
 
 ```bash
 pip install requests defusedxml libzim pytest
-(cd controller && python -m pytest -q)        # 174 tests
-(cd torznab && python -m pytest -q)           # 40 tests
+(cd controller && python -m pytest -q)        # 212 tests
+(cd torznab && python -m pytest -q)           # 57 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
 pip install pyyaml && python -m pytest homelab/tests -q   # the homelab templates

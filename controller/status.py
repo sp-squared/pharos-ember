@@ -153,4 +153,3 @@ def write(path: str, snapshot: dict) -> None:
         json.dump(snapshot, fh, separators=(",", ":"))
     os.chmod(tmp, 0o644)               # the search service reads it as another user
     os.replace(tmp, path)
-

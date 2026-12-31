@@ -15,4 +15,9 @@
 #   PEER_IMPORT_MAX_PER_CYCLE (5). Only for nodes you trust: you seed whatever
 #   they list, so it should be openly licensed.
 #
+# private (optional, after the trust word): with FEDERATION_GOSSIP_SHARE=true
+#   your manifest lists the addresses of the nodes you read, so their friends
+#   can find them; `private` keeps this one out of that list.
+#   friend-pc     k51qzi5uqu5d...               coverage   private
+#
 # `python app.py peers` shows what each node lists.

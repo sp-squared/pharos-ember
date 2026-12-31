@@ -548,6 +548,13 @@ services:
           ipfs config profile apply unixfs-v1-2025 >/dev/null
         fi
 
+        # PubSub (experimental in Kubo, off by default) only for the controller's
+        # rescue alerts: on with FEDERATION_ALERTS=true, off again when it is false.
+        case "$$(echo "$${FEDERATION_ALERTS:-false}" | tr '[:upper:]' '[:lower:]')" in
+          1|true|yes|on) ipfs config --json Pubsub.Enabled true ;;
+          *)             ipfs config --json Pubsub.Enabled false ;;
+        esac
+
         # Keep a home PC's share small: memory for Kubo's peer connections.
         ipfs config Swarm.ResourceMgr.MaxMemory "$${IPFS_MAX_MEMORY:-512MB}"
 

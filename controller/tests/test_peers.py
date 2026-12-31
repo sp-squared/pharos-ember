@@ -134,7 +134,7 @@ def test_read_store_and_keep_last_good(kubo):
     r, db = reader(kubo, clock)
     cid = put(kubo, A1, doc(kits=[{"kit": "k", "magnet": f"magnet:?xt=urn:btih:{V1}"}]))
     p = [peers.Peer("friend", A1, "mirror"), peers.Peer("gone", A2)]
-    assert r.read_all(p) == {"ok": ["friend"], "failed": ["gone"], "waiting": []}
+    assert r.read_all(p) == {"ok": ["friend"], "failed": ["gone"], "waiting": [], "found": []}
     row = db.get_peer(A1)
     assert row["cid"] == cid and row["items"] == 1 and row["bytes"] == 10 and row["trust"] == "mirror"
     assert json.loads(row["kits"])[0]["kit"] == "k"
