@@ -11,6 +11,11 @@ Every CHECK_INTERVAL_SECONDS it:
   5. if that ever goes over the quota (a magnet turned out big, or you lowered
      MAX_STORAGE_GB), follows OVER_QUOTA_ACTION.
 
+When it starts, it also applies the node's qBittorrent settings, including
+the bandwidth limits from .env (QBIT_DOWNLOAD_LIMIT, QBIT_UPLOAD_LIMIT and
+the scheduled slower limits; see bandwidth.py). Change them in .env and run
+`docker compose up -d`: the controller is recreated and applies them.
+
 Retention: by default it never deletes anything. A torrent with no seeders,
 a stalled one or one whose tracker is gone keeps seeding forever, because
 archive swarms depend on peers that come back now and then. Removing torrents
@@ -42,6 +47,7 @@ from dataclasses import dataclass
 
 import requests
 
+import bandwidth
 import kiwix_library
 import sources
 from qbit import Qbit, QbitError
@@ -91,6 +97,8 @@ class Config:
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
             raise ValueError(f"OVER_QUOTA_ACTION must be one of {', '.join(OVER_QUOTA_ACTIONS)}")
+        # qBittorrent speed limits from .env; a typo stops the controller at start
+        self.limits = bandwidth.preferences(lambda k: os.environ.get(k, ""))
 
     @property
     def complete_dir(self):
@@ -164,7 +172,9 @@ class Allocator:
                 "max_seeding_time": -1,
                 "max_inactive_seeding_time_enabled": False,
                 "max_inactive_seeding_time": -1,
+                **c.limits,                      # bandwidth limits from .env
             })
+            log.info("qBittorrent speed limits: %s", bandwidth.describe(c.limits))
         self.configured = True
 
     # ---- one pass
@@ -573,7 +583,11 @@ def cli(cfg: Config, args: list[str]) -> int:
 def main(argv: list[str]) -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    cfg = Config()
+    try:
+        cfg = Config()
+    except ValueError as exc:        # a setting in .env that can't be read
+        log.error("%s", exc)
+        return 1
     if argv and argv[0] not in ("once", "run"):
         return cli(cfg, argv)
     if not cfg.qbit_pass:

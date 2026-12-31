@@ -48,7 +48,7 @@ pharos-ember/
 | `archive-controller` | Every hour: reads `feeds.txt`, asks trackers how many seeders each torrent has, adds the rarest ones until `MAX_STORAGE_GB` is used, and keeps a Kiwix `library.xml` of finished books. Only touches torrents in its own `archive-seed` category. | through `gluetun` |
 | `ipfs` | Kubo (IPFS). Pins the seed kits so each book also has a permanent content address (CID), served at http://localhost:8082/ipfs/&lt;cid&gt; and by any IPFS gateway. WebUI at http://localhost:5001/webui. See `ipfs/README.md`. | through `gluetun` |
 | `kiwix-reader` | Serves the finished `.zim` books at http://localhost:8081 and restarts kiwix-serve within a minute when books are added or removed (`kiwix/reader.sh`). | normal |
-| `torznab` | A Torznab indexer at http://localhost:9090 for Prowlarr, built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN. | normal |
+| `torznab` | The search page at http://localhost:9090, over the catalog and the books already on this node, and a Torznab indexer at http://localhost:9090/api for Prowlarr. The catalog is built from open catalogs (Kiwix, Internet Archive, Project Gutenberg, Academic Torrents) listed in `torznab/sources.txt`. Only reads public catalogs, so it stays off the VPN; it reads the library folder read-only. | normal |
 
 Why the reader runs a script and not `kiwix-serve *.zim`: kiwix-serve reads
 its list of books once at start, so new books never appeared without a
@@ -158,6 +158,51 @@ docker exec alexandria-controller python app.py list
 docker exec alexandria-controller python app.py events 30
 ```
 
+## Search
+
+Open http://localhost:9090 and type a title, author or subject. One page
+searches two things:
+
+- **On this node:** the finished books in `DATA_DIR/library/complete`. Seed
+  kits show each work with its edition, license and IPFS link; Project
+  Gutenberg EPUBs and Kiwix ZIMs take their titles from the catalog; Internet
+  Archive folders their own metadata, and the names of their files are
+  searchable too. **Open** shows a book in the browser (a ZIM opens in the
+  Kiwix reader), **Download** saves it. New books show up within
+  `LIBRARY_SCAN_SECONDS` (5 minutes).
+- **In the catalog:** everything the indexer knows (about 100,000 items),
+  filtered by kind: books, audiobooks, Kiwix libraries, films, Internet
+  Archive, datasets. Items already on this node are marked **On this node**.
+
+The page only reads: it never adds torrents or changes files, and files from
+torrents can't run scripts on it. It is on 127.0.0.1 like the rest; with
+`TORZNAB_BIND=0.0.0.0` your LAN can use it too (then also set `READER_BIND`
+and `IPFS_GATEWAY_BIND` so its Kiwix and IPFS links work there).
+
+## Bandwidth limits
+
+Set these in `.env`, then run `docker compose up -d`. The controller is
+recreated and applies them to qBittorrent when it starts, and logs them
+(`docker logs alexandria-controller | Select-String "speed limits"`).
+
+```
+QBIT_DOWNLOAD_LIMIT=40Mbit      # 0 = no limit
+QBIT_UPLOAD_LIMIT=10Mbit
+QBIT_ALT_DOWNLOAD_LIMIT=10Mbit  # slower limits for busy hours...
+QBIT_ALT_UPLOAD_LIMIT=2Mbit
+QBIT_ALT_SCHEDULE=17:00-23:00   # ...at these times (TZ), empty = no schedule
+QBIT_ALT_DAYS=every_day         # weekdays, weekends, or mon ... sun
+```
+
+A plain number is KiB/s, qBittorrent's own unit; `2MiB` is MiB/s and `20Mbit`
+is megabits per second, the unit internet plans use. Without a schedule, the
+slower limits are what the turtle button in the WebUI switches to. An upload
+limit of about 70 % of your plan's upload speed keeps the rest of the house
+responsive. Limits set in the WebUI by hand last until the controller next
+starts; set `CONFIGURE_QBIT=false` on the controller if you'd rather manage
+them there. `py qbittorrent\setup_qbittorrent.py --env-file .env --check`
+shows what is set.
+
 To add the indexer to Prowlarr, set `TORZNAB_API_KEY` in `.env` and follow
 `torznab/README.md`. Its first catalog build takes a few minutes; watch
 `docker logs -f alexandria-torznab` or http://localhost:9090/health.
@@ -181,7 +226,7 @@ Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
 | 8081 | Kiwix reader (your books) | `READER_BIND` |
 | 8082 | IPFS gateway (Kubo) | `IPFS_GATEWAY_BIND` |
 | 5001 | Kubo API and WebUI, always local only | none |
-| 9090 | Torznab indexer for Prowlarr | `TORZNAB_BIND` |
+| 9090 | Search page, and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
 | `TORRENT_PORT` (6881) | BitTorrent, only without the VPN; behind Gluetun peers come in on the VPN's forwarded port | `TORRENT_PORT` |
 
 Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
@@ -269,7 +314,12 @@ deletes them.
 | `PRUNE_SEEDERS` | 10 | what counts as well seeded |
 | `OVER_QUOTA_ACTION` | stop | over the quota: `stop` unfinished torrents, `remove` them (and well-seeded finished ones), or `none` |
 | `TORZNAB_API_KEY` | | key Prowlarr uses for the indexer (required) |
-| `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine |
+| `TORZNAB_BIND` | 127.0.0.1 | 0.0.0.0 if Prowlarr runs on another machine (opens the search page to your LAN too) |
+| `QBIT_DOWNLOAD_LIMIT`, `QBIT_UPLOAD_LIMIT` | 0 | speed limits; 0 = none (see Bandwidth limits) |
+| `QBIT_ALT_DOWNLOAD_LIMIT`, `QBIT_ALT_UPLOAD_LIMIT` | 0 | slower limits for busy hours |
+| `QBIT_ALT_SCHEDULE`, `QBIT_ALT_DAYS` | empty, every_day | when the slower limits apply, e.g. `17:00-23:00` |
+| `LIBRARY_SCAN_SECONDS` | 300 | how often the search page re-reads the books on this node |
+| `READER_URL`, `IPFS_GATEWAY_URL` | this host, ports 8081 and 8082 | where the search page's Kiwix and IPFS links point, if somewhere else |
 | `TORRENT_PORT` | 6881 | BitTorrent port |
 | `WEBUI_BIND`, `READER_BIND` | 127.0.0.1 | set to 0.0.0.0 to open the WebUI or reader to your LAN |
 | `IPFS_GATEWAY_BIND` | 127.0.0.1 | same for the IPFS gateway (Kubo's API always stays on 127.0.0.1) |
@@ -277,14 +327,14 @@ deletes them.
 
 The controller also sets a few qBittorrent options at start (unfinished files
 in `incomplete/`, space claimed up front, no limit on seeding torrents, share
-limits off). Set `CONFIGURE_QBIT=false` on the controller to stop that.
+limits off, and the speed limits above). Set `CONFIGURE_QBIT=false` on the controller to stop that.
 
 ## Running the tests
 
 ```bash
 pip install requests defusedxml libzim pytest
-(cd controller && python -m pytest -q)        # 48 tests
-(cd torznab && python -m pytest -q)           # 21 tests
+(cd controller && python -m pytest -q)        # 73 tests
+(cd torznab && python -m pytest -q)           # 40 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
 ```
@@ -310,6 +360,12 @@ python -m pytest seed-kits/tests -q
   kit by filestore, the CIDs it computed matched Kubo's for every file and
   folder, and the gateway on 8082 served the files byte for byte. The
   Gluetun route itself is not tested with Kubo.
+- Bandwidth limits against qBittorrent 5.3.2: the setup script and the
+  controller set the limits and the schedule (also one past midnight), a
+  second run changed nothing, and emptying the settings removed the limits.
+- The search page in the Torznab image with a 100,000-item catalog and a
+  test library (a seed kit, an EPUB, a ZIM, an Internet Archive folder and a
+  folder of 3,000 files): each search answered in under 40 ms.
 - On Windows 11 with Docker Desktop: Gluetun (Mullvad) connected, qBittorrent
   left through the VPN, the setup script configured qBittorrent, and the
   Torznab catalog imported Gutenberg and Kiwix (82,000+ items).

@@ -102,6 +102,9 @@ Readarr searches by author and title (`t=book`), and book results come back as
 | `ESTIMATED_BOOK_KB` | 1024 | Size shown for a book that hasn't been grabbed yet |
 | `TRACKERS` | empty | Comma-separated trackers to put in generated torrents (DHT and the web seed work without any) |
 | `PUBLIC_URL` | from the request | Set if Prowlarr reaches the indexer through a proxy |
+| `LIBRARY_DIR` | `/library/complete` | The finished books, mounted read-only, for the search page |
+| `LIBRARY_SCAN_SECONDS` | 300 | How often the search page re-reads that folder |
+| `READER_URL`, `IPFS_GATEWAY_URL` | this host on 8081, 8082 | Where the page's Kiwix and IPFS links point |
 
 A source that fails (a site down, a changed format) keeps its items from the
 last good import; `/health` shows the error. Deleting a line from
@@ -114,6 +117,14 @@ last good import; `/health` shows the error. Deleting a line from
 - `GET /api?t=book&author=...&title=...`, `t=movie`, `t=music`, `t=audio`
 - `GET /dl/<item id>`: the `.torrent`, or a redirect to it
 - `GET /health`
+
+For people (no API key; see the main README's Search section):
+
+- `GET /` and `GET /search?q=...&where=all|node|catalog&cat=books|audiobooks|kiwix|video|archive|data&page=N`
+- `GET /books/<path>`: a finished file from the library (with range requests,
+  so audio and video can seek), or a folder listing. Nothing outside the
+  library folder, no hidden or partial files and no `.torrent` files are
+  served, and HTML or SVG from a torrent is served sandboxed.
 
 TV search and ID searches (`imdbid`, `tvdbid`) return no results instead of an
 error, as the Torznab spec asks.

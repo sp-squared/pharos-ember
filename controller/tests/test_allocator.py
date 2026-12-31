@@ -1,4 +1,7 @@
+import pytest
+
 import app
+import bandwidth
 from conftest import GB, make_torrent
 from statedb import StateDB
 from torrentmeta import TorrentInfo
@@ -408,3 +411,66 @@ def test_zero_size_mount_detected(tmp_path, monkeypatch):
     assert app._disk_free(str(tmp_path)) is None
     monkeypatch.setattr(app.shutil, "disk_usage", lambda p: Usage(100, 40, 60))
     assert app._disk_free(str(tmp_path)) == 60
+
+
+# ------------------------------------------------------------ bandwidth limits
+def test_speed_limits_from_env_are_applied_at_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("QBIT_DOWNLOAD_LIMIT", "5MiB")
+    monkeypatch.setenv("QBIT_UPLOAD_LIMIT", "20Mbit")
+    monkeypatch.setenv("QBIT_ALT_UPLOAD_LIMIT", "512")
+    monkeypatch.setenv("QBIT_ALT_SCHEDULE", "18:00-23:30")
+    monkeypatch.setenv("QBIT_ALT_DAYS", "sunday")
+    alloc, qb = setup(tmp_path, {"a": 1}, {"a": 1})
+    alloc.run_once()
+    p = qb.prefs
+    assert (p["dl_limit"], p["up_limit"], p["alt_up_limit"], p["alt_dl_limit"]) == \
+        (5 * 1024 * 1024, 2441 * 1024, 512 * 1024, 0)
+    assert p["scheduler_enabled"] is True
+    assert (p["schedule_from_hour"], p["schedule_to_hour"], p["schedule_to_min"],
+            p["scheduler_days"]) == (18, 23, 30, 9)
+    assert p["max_ratio_enabled"] is False          # the archive settings still apply
+
+
+def test_no_limits_set_means_no_limit(tmp_path, monkeypatch):
+    for k in bandwidth.KEYS:
+        monkeypatch.delenv(k, raising=False)
+    alloc, qb = setup(tmp_path, {"a": 1}, {"a": 1})
+    alloc.run_once()
+    assert (qb.prefs["dl_limit"], qb.prefs["up_limit"]) == (0, 0)
+    assert qb.prefs["scheduler_enabled"] is False
+
+
+def test_bad_limit_stops_the_controller_with_a_clear_message(monkeypatch, caplog):
+    monkeypatch.setenv("QBIT_UPLOAD_LIMIT", "5 megs")
+    monkeypatch.setenv("QBIT_PASS", "x")
+    assert app.main([]) == 1
+    assert "QBIT_UPLOAD_LIMIT" in caplog.text
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", 0), ("0", 0), ("off", 0), ("2048", 2048 * 1024), ("2MiB", 2 * 1024 ** 2),
+    ("2 MiB/s", 2 * 1024 ** 2), ("1.5MB", 1465 * 1024), ("20Mbit", 2441 * 1024),
+    ("20mbps", 2441 * 1024), ("500kbps", 61 * 1024), ("750KiB", 750 * 1024), ("0.1", 1024),
+])
+def test_parse_speed(raw, expected):
+    assert bandwidth.parse_speed("X", raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["fast", "5x", "-5", "1e3", "2MiBps"])
+def test_parse_speed_rejects(raw):
+    with pytest.raises(bandwidth.BandwidthError):
+        bandwidth.parse_speed("X", raw)
+
+
+@pytest.mark.parametrize("raw", ["17:00", "25:00-26:00", "17:00-17:00", "5pm-11pm"])
+def test_parse_schedule_rejects(raw):
+    with pytest.raises(bandwidth.BandwidthError):
+        bandwidth.parse_schedule(raw)
+
+
+def test_describe():
+    p = bandwidth.preferences({"QBIT_DOWNLOAD_LIMIT": "40Mbit", "QBIT_ALT_SCHEDULE": "17:00-23:00",
+                               "QBIT_ALT_DOWNLOAD_LIMIT": "10Mbit"}.get)
+    assert bandwidth.describe(p) == ("download 4.8 MiB/s (40 Mbit/s), upload no limit; from 17:00 "
+                                     "to 23:00 every day: download 1.2 MiB/s (10 Mbit/s), "
+                                     "upload no limit")

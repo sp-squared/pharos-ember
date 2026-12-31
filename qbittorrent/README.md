@@ -24,6 +24,7 @@ the same qBittorrent does (for example *arr apps).
 | Listening port | `TORRENT_PORT` (6881), fixed, UPnP off | Matches the port Docker publishes. |
 | WebUI login | `QBIT_USER` / `QBIT_PASS` from `.env` | Replaces the temporary password the linuxserver image prints on first start. |
 | Network interface | `QBIT_BIND_INTERFACE` if set (use `tun0` behind Gluetun) | A second kill switch: qBittorrent never uses another interface. |
+| Speed limits | `QBIT_DOWNLOAD_LIMIT`, `QBIT_UPLOAD_LIMIT`, and `QBIT_ALT_*` for slower limits on a schedule (0 = no limit) | Seeding leaves room on your connection. The controller applies the same values each time it starts (see the main README's Bandwidth limits). |
 
 It changes nothing else, and never touches torrents outside the category.
 

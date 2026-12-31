@@ -38,6 +38,9 @@ class FakeQbit:
             "listen_port": 6881, "random_port": False, "upnp": True,
             "add_stopped_enabled": False, "bypass_local_auth": False,
             "current_network_interface": "", "web_ui_username": "admin",
+            "dl_limit": 0, "up_limit": 0, "alt_dl_limit": 10240, "alt_up_limit": 10240,
+            "scheduler_enabled": False, "schedule_from_hour": 8, "schedule_from_min": 0,
+            "schedule_to_hour": 20, "schedule_to_min": 0, "scheduler_days": 0,
         }
         self.categories = {}
         self.torrents = [
@@ -105,6 +108,15 @@ def make_handler(q: FakeQbit):
                     q.user = new.pop("web_ui_username")
                 if "web_ui_password" in new:
                     q.password = new.pop("web_ui_password")
+                # like qBittorrent 5.3: an hour without its minute is ignored,
+                # and speed limits are kept in whole KiB/s
+                for end in ("from", "to"):
+                    if (f"schedule_{end}_hour" in new) != (f"schedule_{end}_min" in new):
+                        new.pop(f"schedule_{end}_hour", None)
+                        new.pop(f"schedule_{end}_min", None)
+                for k in ("dl_limit", "up_limit", "alt_dl_limit", "alt_up_limit"):
+                    if k in new:
+                        new[k] = new[k] // 1024 * 1024
                 q.prefs.update({k: v for k, v in new.items() if k in q.prefs})
                 return self._send(200)
             if self.path == "/api/v2/torrents/createCategory":
@@ -190,6 +202,38 @@ class SetupTests(unittest.TestCase):
         after = json.dumps([self.q.prefs, self.q.categories, self.q.torrents], sort_keys=True)
         self.assertEqual(before, after)
         self.assertEqual(self.q.failed_logins, fails)  # no wasted logins (they lead to bans)
+
+    def test_speed_limits_from_env(self):
+        with open(self.env, "a") as fh:
+            fh.write("QBIT_DOWNLOAD_LIMIT=40Mbit\nQBIT_UPLOAD_LIMIT=1024   # KiB/s\n"
+                     "QBIT_ALT_DOWNLOAD_LIMIT=2MiB\nQBIT_ALT_UPLOAD_LIMIT=256\n"
+                     "QBIT_ALT_SCHEDULE=17:30-23:00\nQBIT_ALT_DAYS=weekdays\n")
+        self.assertEqual(self.run_setup("--temp-pass", TEMP), 0)
+        p = self.q.prefs
+        self.assertEqual((p["dl_limit"], p["up_limit"]), (4883 * 1024, 1024 * 1024))
+        self.assertEqual((p["alt_dl_limit"], p["alt_up_limit"]), (2 * 1024 * 1024, 256 * 1024))
+        self.assertTrue(p["scheduler_enabled"])
+        self.assertEqual((p["schedule_from_hour"], p["schedule_from_min"],
+                          p["schedule_to_hour"], p["schedule_to_min"], p["scheduler_days"]),
+                         (17, 30, 23, 0, 1))
+        self.assertEqual(self.run_setup(), 0)          # second run: nothing to change
+        # removing the lines from .env removes the limits again
+        with open(self.env) as fh:
+            kept = [line for line in fh if not line.startswith("QBIT_") or "LIMIT" not in line
+                    and "ALT_" not in line]
+        with open(self.env, "w") as fh:
+            fh.writelines(kept)
+        self.assertEqual(self.run_setup(), 0)
+        p = self.q.prefs
+        self.assertEqual((p["dl_limit"], p["up_limit"], p["alt_dl_limit"], p["alt_up_limit"]),
+                         (0, 0, 0, 0))
+        self.assertFalse(p["scheduler_enabled"])
+
+    def test_bad_speed_limit_fails_cleanly(self):
+        with open(self.env, "a") as fh:
+            fh.write("QBIT_UPLOAD_LIMIT=fast\n")
+        self.assertEqual(self.run_setup("--temp-pass", TEMP), 1)
+        self.assertIsNone(self.q.password)             # nothing was touched
 
     def test_restart_stopped_only_in_category(self):
         self.assertEqual(self.run_setup("--temp-pass", TEMP, "--restart-stopped"), 0)
