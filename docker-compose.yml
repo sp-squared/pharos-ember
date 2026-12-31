@@ -102,6 +102,7 @@ services:
       - CHECK_INTERVAL_SECONDS=${CHECK_INTERVAL_SECONDS:-3600}
       - PRUNE_WELL_SEEDED=${PRUNE_WELL_SEEDED:-false}
       - PRUNE_SEEDERS=${PRUNE_SEEDERS:-10}
+      - PRUNE_FOR_SEEDERS=${PRUNE_FOR_SEEDERS:-2}
       - OVER_QUOTA_ACTION=${OVER_QUOTA_ACTION:-stop}
       - CATEGORY=${ARCHIVE_CATEGORY:-archive-seed}
       # speed limits, applied to qBittorrent each time the controller starts
@@ -128,6 +129,13 @@ services:
       - VPN_GUARD=${VPN_GUARD:-true}
       - VPN_INTERFACE=tun0
       - VPN_GUARD_GRACE_SECONDS=${VPN_GUARD_GRACE_SECONDS:-30}
+      # rare torrents pinned in IPFS by reference (controller/rarepin.py)
+      - IPFS_PIN_RARE=${IPFS_PIN_RARE:-false}
+      - IPFS_RARE_SEEDERS=${IPFS_RARE_SEEDERS:-2}
+      - IPFS_PIN_ITEM_MAX_GB=${IPFS_PIN_ITEM_MAX_GB:-20}
+      - IPFS_PIN_TOTAL_MAX_GB=${IPFS_PIN_TOTAL_MAX_GB:-200}
+      - IPFS_PIN_PER_CYCLE=${IPFS_PIN_PER_CYCLE:-1}
+      - SWARM_CHECK_HOURS=${SWARM_CHECK_HOURS:-24}
       - STATE_FILE=/data/state.json
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
