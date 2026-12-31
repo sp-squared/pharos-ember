@@ -37,10 +37,12 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py events [N]      the last N things it did (default 30)
     python app.py allow HASH      let it add a torrent again that you removed by hand
     python app.py manifest        the node manifest: what this node seeds, for other nodes
+    python app.py node            this node's IPNS address and its last publish
 
 Each cycle it also writes node-manifest.json in the state folder: the finished
 torrents and seed kits this node shares, for other Pharos Ember nodes (see
-manifest.py).
+manifest.py). With FEDERATION_PUBLISH=true it also publishes that file over
+IPFS under the node's own key, so other nodes can read it (see publish.py).
 """
 from __future__ import annotations
 
@@ -58,6 +60,8 @@ import bandwidth
 import kiwix_library
 import manifest
 import sources
+from kubo import Kubo, KuboError
+from publish import Publisher
 from qbit import Qbit, QbitError
 from statedb import IN_CLIENT, StateDB
 from torrentmeta import TorrentInfo, scrape_seeders
@@ -101,6 +105,10 @@ class Config:
     retry_failed: float = env("RETRY_FAILED_HOURS", 24, float) * 3600
     ia_rows: int = env("IA_SEARCH_ROWS", 50, int)
     configure_qbit: bool = env("CONFIGURE_QBIT", True, bool)
+    # node sharing: publish node-manifest.json over IPFS (publish.py); off by default
+    federation_publish: bool = env("FEDERATION_PUBLISH", False, bool)
+    ipfs_api: str = env("IPFS_API_URL", "http://localhost:5001")
+    republish_hours: float = env("FEDERATION_REPUBLISH_HOURS", 12, float)
 
     def __post_init__(self):
         if self.over_quota not in OVER_QUOTA_ACTIONS:
@@ -162,6 +170,8 @@ class Allocator:
         self.disk_free = disk_free or (lambda: _disk_free(cfg.downloads))
         self.db = db or StateDB(cfg.db_file, now=now)
         self.configured = False
+        self.publisher = Publisher(Kubo(cfg.ipfs_api), self.db, now,
+                                   republish_seconds=cfg.republish_hours * 3600)
 
     # ---- setup
     def configure_qbit(self) -> None:
@@ -253,20 +263,35 @@ class Allocator:
         return summary
 
     def write_manifest(self) -> dict | None:
-        """Write node-manifest.json: what this node shares, for other nodes.
-        A problem here is logged and never stops the cycle."""
+        """Write node-manifest.json: what this node shares, for other nodes,
+        and publish it with FEDERATION_PUBLISH. A problem here is logged and
+        never stops the cycle."""
         c = self.cfg
         try:
+            node = None
+            if c.federation_publish:
+                try:
+                    node = self.publisher.node_name()
+                except KuboError as exc:
+                    node = self.publisher.state().get("name")
+                    log.warning("IPFS (Kubo) not ready for publishing: %s", exc)
             ours = self.qb.torrents(category=c.category)
             rows = {r["infohash"]: r for r in self.db.all()}
-            m = manifest.build(ours, rows, manifest.read_kits(c.complete_dir), c.keep_tag, self.now())
+            m = manifest.build(ours, rows, manifest.read_kits(c.complete_dir), c.keep_tag,
+                               self.now(), node=node)
             if manifest.write(c.manifest_file, m):
                 log.info("node manifest: %d finished item(s), %d seed kit(s)",
                          len(m["items"]), len(m["kits"]))
-            return m
         except Exception as exc:
             log.warning("could not write the node manifest: %s", exc)
             return None
+        if c.federation_publish and node:
+            try:
+                with open(c.manifest_file, "rb") as fh:
+                    self.publisher.publish(fh.read())
+            except Exception as exc:
+                log.warning("could not publish the node manifest: %s", exc)
+        return m
 
     def sync(self, ours: list[dict], present: set[str]) -> None:
         """Bring the database in line with what qBittorrent actually holds."""
@@ -620,6 +645,22 @@ def cli(cfg: Config, args: list[str]) -> int:
         except FileNotFoundError:
             print("no node manifest yet: it is written at the end of each cycle")
             return 1
+    elif cmd == "node":
+        st = db.get_kv("node_publish", {}) or {}
+        if not cfg.federation_publish:
+            print("publishing is off (FEDERATION_PUBLISH=false in .env)")
+        if not st.get("name"):
+            print("no IPNS address yet: it is made on the first cycle with FEDERATION_PUBLISH=true")
+            return 0 if not cfg.federation_publish else 1
+        print(f"this node's address:  {st['name']}")
+        print(f"  read it:            ipfs name resolve /ipns/{st['name']}")
+        print(f"  on this node:       http://localhost:8082/ipns/{st['name']}")
+        if st.get("published_at"):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["published_at"]))
+            print(f"last published:       {when}, manifest /ipfs/{st['cid']}")
+        if st.get("error"):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st["error_at"]))
+            print(f"last attempt failed:  {when}: {st['error']}")
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")

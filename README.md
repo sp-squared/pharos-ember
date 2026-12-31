@@ -37,6 +37,8 @@ pharos-ember/
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
     ├── kiwix_library.py      writes library.xml (for Kiwix apps that still read it)
     ├── manifest.py           node-manifest.json: what this node shares, for other nodes
+    ├── publish.py            publishes the manifest over IPFS (IPNS) with FEDERATION_PUBLISH
+    ├── kubo.py               Kubo (IPFS) RPC API client
     └── tests/                unit tests (pytest)
 ```
 
@@ -165,7 +167,7 @@ docker exec alexandria-controller python app.py list
 docker exec alexandria-controller python app.py events 30
 ```
 
-## Node manifest (sharing with other nodes, stage 1)
+## Node manifest (sharing with other nodes)
 
 Each cycle the controller also writes `node-manifest.json` in its state
 volume: a short list of what this node shares, so that Pharos Ember nodes
@@ -184,6 +186,35 @@ SHA-256 of its `MANIFEST.sha256`. It leaves out the names of works and
 folders, local paths, the quota and free space, `feeds.txt`, IP addresses and
 VPN settings, and anything still downloading. The file is only rewritten
 when what it lists changes.
+
+### Publishing it over IPFS
+
+Set `FEDERATION_PUBLISH=true` in `.env` and run `docker compose up -d` to
+publish the manifest, so other nodes can read it. Kubo (the `ipfs` service)
+must be running. On the next cycle the controller makes an IPFS key called
+`pharos-ember-node` in Kubo (once; it stays in Kubo's volume), adds the
+manifest to Kubo, pinned, and points the key's IPNS name at it. Kubo signs
+that record with the key, so nobody else can publish under this address. It
+publishes again when the manifest changes, and at least every
+`FEDERATION_REPUBLISH_HOURS` (12) so the record stays alive.
+
+```bash
+docker exec alexandria-controller python app.py node
+```
+
+shows the node's address (`k51...`) and the last publish. Give the address
+to the people whose nodes should read yours; they can read the manifest with
+`ipfs name resolve /ipns/<address>`, or open
+http://localhost:8082/ipns/&lt;address&gt; on their own node. Reading other nodes'
+manifests is the next stage.
+
+What publishing reveals: the IPFS network sees that this key exists and serves
+this list, from the VPN's address, the same way torrent peers already see
+what you seed. To stop publishing, set `FEDERATION_PUBLISH=false` and also
+delete the key with `docker exec alexandria-ipfs ipfs key rm pharos-ember-node`,
+because Kubo keeps republishing the record of every key it holds. The record
+then expires within 48 hours. Turning publishing on again makes a new key, so
+the node gets a new address.
 
 ## Search
 
