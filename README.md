@@ -4,6 +4,13 @@
 
 # Pharos Ember (Ⲫⲁⲣⲟⲥ Ⲉⲙⲃⲉⲣ)
 
+[![License: AGPL-3.0](https://shields.io)](./LICENSE)
+[![Docker Compose](https://shields.io)](https://docker.com)
+[![Python 3.15](https://shields.io)](https://python.org)
+[![Kiwix](https://shields.io)](https://kiwix.org)
+[![IPFS](https://shields.io)](https://ipfs.tech)
+![Static Badge](https://shields.io)
+
 A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN and
 serves them offline through Kiwix.
 
