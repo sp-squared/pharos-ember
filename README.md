@@ -4,12 +4,12 @@
 
 # Pharos Ember (Ⲫⲁⲣⲟⲥ Ⲉⲙⲃⲉⲣ)
 
-[![License: AGPL-3.0](https://shields.io)](./LICENSE)
-[![Docker Compose](https://shields.io)](https://docker.com)
-[![Python 3.15](https://shields.io)](https://python.org)
-[![Kiwix](https://shields.io)](https://kiwix.org)
-[![IPFS](https://shields.io)](https://ipfs.tech)
-![Static Badge](https://shields.io)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](./LICENSE)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](https://www.docker.com/)
+[![Python 3.15](https://img.shields.io/badge/Python-3.15-3776AB.svg)](https://www.python.org/)
+[![Kiwix](https://img.shields.io/badge/Kiwix-Offline%20Reader-green.svg)](https://kiwix.org/)
+[![IPFS](https://img.shields.io/badge/IPFS-Kubo-65C2CB.svg)](https://ipfs.tech/)
+![New Alexandria: Open Knowledge](https://img.shields.io/badge/New%20Alexandria%3A%20Open%20Knowledge-8A2BE2.svg)
 
 A self-hosted Docker node that seeds rare open-knowledge torrents behind a VPN and
 serves them offline through Kiwix.
