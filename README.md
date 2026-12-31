@@ -306,8 +306,8 @@ change a line here.
 | kiwix-reader | `ghcr.io/kiwix/kiwix-serve` | 4.0.0 | `docker-compose.yml` |
 | ipfs | `ipfs/kubo` | v0.43.2 | `docker-compose.yml` |
 | port-sync | `curlimages/curl` | 8.24.0 | `gluetun/docker-compose.gluetun.yml` |
-| tailscale (optional) | `tailscale/tailscale` | v1.104.7 (stable) | `gluetun/tailscale/docker-compose.tailscale.yml` |
-| archive-controller, torznab | `python` (base image) | 3.12.16-slim-trixie | `controller/Dockerfile`, `torznab/Dockerfile` |
+| tailscale (optional) | `tailscale/tailscale` | v1.106.6 | `gluetun/tailscale/docker-compose.tailscale.yml` |
+| archive-controller, torznab | `python` (base image) | 3.15.3-slim-trixie | `controller/Dockerfile`, `torznab/Dockerfile` |
 
 Python packages are pinned too, in each `requirements.txt`.
 
