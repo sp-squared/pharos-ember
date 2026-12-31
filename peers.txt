@@ -10,10 +10,9 @@
 # coverage (the default): their list only changes the order in which this node
 #   adds works from its own feeds.txt. It can never make this node download
 #   anything new.
-# mirror: also lets this node add works that node holds, within limits. Only
-#   for nodes you trust. (Read and stored for now; imports come in a later
-#   version.)
+# mirror: also lets this node add works that node holds and your feeds don't
+#   list, up to PEER_IMPORT_MAX_GB (10% of MAX_STORAGE_GB by default) and
+#   PEER_IMPORT_MAX_PER_CYCLE (5). Only for nodes you trust: you seed whatever
+#   they list, so it should be openly licensed.
 #
-# These lists only change the order in which this node adds works from its own
-# feeds.txt (fewest copies on these nodes first; `python app.py peers` shows
-# them). Nothing a peer lists is downloaded unless your own feeds list it.
+# `python app.py peers` shows what each node lists.

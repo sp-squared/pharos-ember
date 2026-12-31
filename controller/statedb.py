@@ -242,6 +242,41 @@ class StateDB:
             "WHERE i.ih IS NOT NULL AND p.last_ok_at >= ? GROUP BY i.ih", (since,))
         return {r["ih"]: r["n"] for r in rows}
 
+    def mirror_items(self, since: float) -> list[dict]:
+        """Items listed by `mirror` peers read at or after `since`, with the
+        peer's name and, for seed kits, the kit's name. Fewest peers first."""
+        rows = self.db.execute(
+            "SELECT i.ih, i.ih2, i.size, i.kind, p.name peer, p.kits, "
+            "(SELECT COUNT(DISTINCT address) FROM peer_items j WHERE j.ih = i.ih) n "
+            "FROM peer_items i JOIN peers p USING(address) "
+            "WHERE p.trust='mirror' AND p.last_ok_at >= ? AND i.ih IS NOT NULL "
+            "ORDER BY n, i.ih", (since,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["kit"] = None
+            if d.pop("kind") == "kit":
+                for k in json.loads(d["kits"] or "[]"):
+                    if k.get("magnet") and f"btih:{d['ih']}" in k["magnet"]:
+                        d["kit"] = k["kit"]
+            d.pop("kits")
+            out.append(d)
+        return out
+
+    def peer_kit(self, ih: str) -> dict | None:
+        """The seed kit entry a peer published for this infohash, if any."""
+        for r in self.db.execute("SELECT kits FROM peers WHERE kits IS NOT NULL"):
+            for k in json.loads(r["kits"] or "[]"):
+                if k.get("magnet") and f"btih:{ih}" in k["magnet"]:
+                    return k
+        return None
+
+    def imported_bytes(self) -> int:
+        """Bytes held by torrents added from `mirror` peers."""
+        q = ("SELECT COALESCE(SUM(size), 0) FROM torrents WHERE source LIKE 'peer:%' "
+             f"AND status IN ({','.join('?' * len(IN_CLIENT))})")
+        return self.db.execute(q, IN_CLIENT).fetchone()[0]
+
     def peer_overlap(self, address: str) -> int:
         """How many of a peer's items this node holds too (in the client)."""
         q = ("SELECT COUNT(*) FROM peer_items p JOIN torrents t ON t.infohash = p.ih "
