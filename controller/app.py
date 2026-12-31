@@ -525,7 +525,9 @@ class Allocator:
             log.debug("could not read the files of %s: %s", infohash, exc)
             return None
         keep = [(k, n) for k, n in self.db.content_keys(infohash) if k.startswith("cid:")]
-        self.db.set_content(infohash, content.keys_for(desc) + keep)
+        # btih: the torrent itself, so a torrent with no big files is indexed once too
+        self.db.set_content(infohash, [(f"btih:{infohash.lower()}", 0)]
+                            + content.keys_for(desc) + keep)
         return desc
 
     def duplicate(self, cand: dict) -> str | None:
