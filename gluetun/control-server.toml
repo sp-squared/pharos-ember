@@ -1,0 +1,14 @@
+# Gluetun's control server (port 8000). It is never published: only
+# containers on the node's Compose network can reach it at gluetun:8000.
+#
+# This role opens three read-only routes, without a key, so the control panel
+# (http://localhost:9090/status) and the VPN alert can see whether the tunnel
+# is up, its exit address and its forwarded port. Every other route (stopping
+# the VPN, reading or changing settings) matches no role here and stays
+# closed, because Gluetun denies anything no role allows.
+# Mounted by docker-compose.yml; recreate Gluetun after a change:
+#   docker compose up -d gluetun
+[[roles]]
+name = "pharos-ember-status"
+routes = ["GET /v1/vpn/status", "GET /v1/publicip/ip", "GET /v1/portforward"]
+auth = "none"

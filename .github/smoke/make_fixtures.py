@@ -69,7 +69,8 @@ class Page(Item):
 def make_zim(path: str, title: str, name: str) -> None:
     html = (f"<html><head><title>{title}</title></head><body><h1>{title}</h1>"
             "<p>A tiny book made by the Pharos Ember smoke test.</p></body></html>")
-    with Creator(path).config_indexing(False, "eng") as zim:
+    # full-text index on, so the smoke test can search inside the books
+    with Creator(path).config_indexing(True, "eng") as zim:
         zim.set_mainpath("home")
         zim.add_item(Page("home", title, html))
         for key, value in (("Name", name), ("Title", title), ("Language", "eng"),

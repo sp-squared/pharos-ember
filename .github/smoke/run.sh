@@ -7,7 +7,8 @@
 #   2. kiwix/reader.sh notices the finished book and reloads kiwix-serve, and
 #      reloads again when a second book appears,
 #   3. the controller's node manifest is valid JSON that lists the torrent,
-#   4. the torznab search page answers its health check.
+#   4. the torznab search page answers its health check, finds an article
+#      inside a ZIM through the reader, and shows the status page and feed.
 #
 # Run from anywhere in the repo:  .github/smoke/run.sh
 # Needs Docker with Compose, and python3 with libzim (pip install -r
@@ -79,6 +80,9 @@ wait_for() {
 }
 reader_log_has() { dc logs --no-color kiwix-reader 2>&1 | grep -qF "$1"; }
 url_has() { curl -sf --noproxy localhost,127.0.0.1 "$1" | grep -qF "$2"; }
+# for whole pages: grep -q stops reading early, and with pipefail curl's
+# broken pipe would count as a miss
+page_has() { curl -sf --noproxy localhost,127.0.0.1 -o "$WORK/page" "$1" && grep -qF "$2" "$WORK/page"; }
 seeding() { dc exec -T archive-controller python app.py list seeding | grep -q "^$INFOHASH "; }
 manifest_lists() { dc exec -T archive-controller python app.py manifest | grep -qF "\"ih\":\"$INFOHASH\""; }
 
@@ -122,6 +126,14 @@ dc exec -T archive-controller python app.py manifest > "$WORK/node-manifest.json
 
 echo "== torznab"
 wait_for 60 "search page health check" url_has http://127.0.0.1:9090/health '"items"'
+# a word inside both test ZIMs: the search page asks kiwix-serve and links to the article
+wait_for 60 "search finds the article inside a ZIM" page_has "http://127.0.0.1:9090/search?q=tiny" ':8081/content/'
+
+echo "== status page"
+wait_for 60 "status page reads the controller's status file" \
+  page_has http://127.0.0.1:9090/status.json 'pharos-ember/node-status/1'
+page_has http://127.0.0.1:9090/status 'Rarest torrents rescued' || { echo "FAIL  status page"; exit 1; }
+page_has http://127.0.0.1:9090/alerts.rss '<rss' || { echo "FAIL  alerts feed"; exit 1; }
 
 failed=0
 echo "== smoke test passed"
