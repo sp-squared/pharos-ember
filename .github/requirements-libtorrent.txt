@@ -1,0 +1,3 @@
+# seed-kits only: the libtorrent check (SEEDKIT_LIBTORRENT=1) loads each kit's
+# torrent in a real client. libtorrent 2.1.3 has wheels for Python 3.9-3.13.
+libtorrent==2.1.3

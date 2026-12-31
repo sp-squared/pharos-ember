@@ -19,19 +19,30 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PYTHON_VERSION: "3.12"   # matches the controller and torznab Dockerfiles
   KUBO_VERSION: v0.43.2    # the version seed-kits' CID test was checked against
   KUBO_SHA512: ff9c6ad1220d1eab0eb77b891c02ef986199a730f4ee0b801fc71713c47a799fa98f25d591f628d79427abc26cf7391d78e38ac5424df031b58833436c7eae94
 
 jobs:
   python:
-    name: ${{ matrix.suite }}
+    name: ${{ matrix.suite }} (Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        suite: [controller, torznab, qbittorrent, seed-kits]
+        # controller and torznab run in containers: keep their Python equal
+        # to the FROM line of controller/Dockerfile and torznab/Dockerfile.
+        # qbittorrent's setup script and seedkit.py run on the node's own
+        # Python; seed-kits also needs libtorrent, which has no wheel past 3.13.
+        include:
+          - suite: controller
+            python: "3.15"
+          - suite: torznab
+            python: "3.15"
+          - suite: qbittorrent
+            python: "3.12"
+          - suite: seed-kits
+            python: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,18 +50,24 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: |
             controller/requirements.txt
             torznab/requirements.txt
             .github/requirements-test.txt
+            .github/requirements-libtorrent.txt
 
       - name: Install packages
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           python -m pip install --upgrade pip
           pip install -r controller/requirements.txt -r torznab/requirements.txt \
                       -r .github/requirements-test.txt
+          if [ "$SUITE" = seed-kits ]; then
+            pip install -r .github/requirements-libtorrent.txt
+          fi
 
       - name: Start Kubo (offline) for the IPFS pin test
         if: matrix.suite == 'seed-kits'
