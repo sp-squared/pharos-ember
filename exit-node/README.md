@@ -181,9 +181,11 @@ its `.env` to the `EXIT_` names. Or keep running it where it is.
   Gluetun's network, advertising an exit node) on Windows 11 with Docker
   Desktop, next to a running Pharos Ember node with its own Mullvad key: the
   tunnel connected, `home-exit` joined the tailnet, and after approval a
-  phone using it left through a Mullvad US server. That run used the same
-  services with older setting names; this exact file, with its `EXIT_`
-  names and pinned images, hasn't run against a real VPN yet.
+  phone using it left through a Mullvad US server.
+- This exact file, with its `EXIT_` names and pinned images, on the same
+  machine (started with `-p` to keep the earlier login): its tunnel had its
+  own address, separate from the node's, and a phone on `home-exit` left
+  through Mullvad.
 - In CI: `docker compose config` with `.env.example` and placeholder keys;
   a missing key stops `up` with a clear message; the node's
   `WIREGUARD_PRIVATE_KEY` and `TS_AUTHKEY` in the shell are not used.
