@@ -201,7 +201,8 @@ def test_full_cycle_over_http(server, tmp_path):
                      max_storage=6 * GB, min_free=0)
     qb = Qbit(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass)
     qb.login()
-    alloc = app.Allocator(cfg, qb, http=Http(files), disk_free=lambda: 100 * GB)
+    alloc = app.Allocator(cfg, qb, http=Http(files), disk_free=lambda: 100 * GB,
+                          state_free=lambda: 100 * GB)
     alloc.seeders = lambda ih, tr: 0
     summary = alloc.run_once()
     assert sorted(summary["added"]) == ["books", "wiki"]

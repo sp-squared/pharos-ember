@@ -73,10 +73,12 @@ class Kubo:
                                           "allow-offline": "false"}, timeout=timeout)
         return out["Name"]
 
-    def resolve(self, name: str, timeout: float = 60) -> str:
-        """The /ipfs/<cid> path an IPNS name points to now (asks the network,
-        not Kubo's cache)."""
-        out = self._call("name/resolve", {"arg": f"/ipns/{name}", "recursive": "true",
+    def resolve(self, name: str, timeout: float = 60, recursive: bool = True) -> str:
+        """The path an IPNS name points to now (asks the network, not Kubo's
+        cache). With recursive=False only the record signed by this name's
+        own key is followed, so the answer may be another /ipns/ name."""
+        out = self._call("name/resolve", {"arg": f"/ipns/{name}",
+                                          "recursive": "true" if recursive else "false",
                                           "nocache": "true"}, timeout=timeout)
         return out["Path"]
 

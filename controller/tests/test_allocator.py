@@ -90,7 +90,7 @@ def setup(tmp_path, torrents, seeders, feed_extra=(), clock=None, **cfg_kw):
     clock = clock or {"t": 1_000_000}
     qb = FakeQbit()
     alloc = app.Allocator(cfg, qb, http=Http(files), now=lambda: clock["t"],
-                          disk_free=lambda: 10_000 * GB)
+                          disk_free=lambda: 10_000 * GB, state_free=lambda: 10_000 * GB)
     alloc.seeders = lambda ih, trackers: by_hash.get(ih)
     return alloc, qb
 
@@ -151,7 +151,8 @@ def test_state_survives_restart(tmp_path):
     alloc, qb = setup(tmp_path, {"a": 1}, {"a": 1}, max_storage=5 * GB)
     alloc.run_once()
     alloc.db.close()
-    again = app.Allocator(alloc.cfg, qb, http=alloc.http, now=alloc.now, disk_free=alloc.disk_free)
+    again = app.Allocator(alloc.cfg, qb, http=alloc.http, now=alloc.now, disk_free=alloc.disk_free,
+                          state_free=alloc.state_free)
     assert again.db.url_meta("https://open.example/a.torrent")["size"] == 1 * GB
     assert again.db.get(qb.by_name("a")["hash"])["status"] in ("added", "downloading")
 
@@ -167,7 +168,8 @@ def test_quota_counts_full_size_not_downloaded_bytes(tmp_path):
 
 
 def test_disk_reserve_limits_adds(tmp_path):
-    alloc, qb = setup(tmp_path, {"a": 3, "b": 3}, {"a": 1, "b": 2}, max_storage=100 * GB)
+    alloc, qb = setup(tmp_path, {"a": 3, "b": 3}, {"a": 1, "b": 2}, max_storage=100 * GB,
+                      disk_floor=0)
     alloc.disk_free = lambda: 4 * GB
     assert alloc.run_once()["added"] == ["a"]   # 3 GB still to download leaves 1 GB
 
@@ -474,3 +476,48 @@ def test_describe():
     assert bandwidth.describe(p) == ("download 4.8 MiB/s (40 Mbit/s), upload no limit; from 17:00 "
                                      "to 23:00 every day: download 1.2 MiB/s (10 Mbit/s), "
                                      "upload no limit")
+
+
+# ------------------------------------------------------------ hard free-space floor
+def test_disk_floor_stops_downloads_and_adds_nothing(tmp_path):
+    alloc, qb = setup(tmp_path, {"a": 1, "b": 1}, {"a": 1, "b": 2}, max_storage=100 * GB,
+                      disk_floor=10 * GB, max_adds=1)
+    assert alloc.run_once()["added"] == ["a"]
+    qb.finish("a", swarm_seeds=1)
+    add_to_feed(alloc, "c", 1)
+    qb.add(category=CAT, tags=[CAT], save_path="x/complete",
+           torrent_bytes=make_torrent("d", GB))         # a download in progress
+    published = []
+    alloc.write_manifest = lambda: published.append(1)
+    alloc.disk_free = lambda: 9 * GB                    # something else fills the drive
+    summary = alloc.run_once()
+    assert summary["added"] == [] and summary["held_for_disk"] == ["d"]
+    assert "library folder 9.00 GB free" in summary["disk_low"]
+    assert qb.by_name("d")["state"] == "stoppedDL"
+    assert qb.by_name("a")["state"] != "stoppedUP"      # finished ones keep seeding
+    assert alloc.db.get(qb.by_name("d")["hash"])["hold"] == "disk floor"
+    assert published == []                              # no IPFS add, no peer reads
+    assert alloc.run_once()["held_for_disk"] == []      # already stopped, not again
+    alloc.disk_free = lambda: 12 * GB                   # over the floor, not by enough
+    assert alloc.run_once()["restarted"] == []
+    alloc.disk_free = lambda: 40 * GB
+    summary = alloc.run_once()
+    assert summary["restarted"] == ["d"] and summary["added"]
+    assert qb.by_name("d")["state"] == "downloading" and published
+
+
+def test_disk_floor_watches_the_database_folder_too(tmp_path):
+    alloc, qb = setup(tmp_path, {"a": 1}, {"a": 1}, max_storage=100 * GB, disk_floor=10 * GB)
+    alloc.state_free = lambda: 2 * GB
+    summary = alloc.run_once()
+    assert summary["added"] == [] and "database folder 2.00 GB free" in summary["disk_low"]
+
+
+def test_disk_floor_off_or_unmeasurable(tmp_path):
+    alloc, qb = setup(tmp_path, {"a": 1}, {"a": 1}, max_storage=100 * GB, disk_floor=0)
+    alloc.state_free = lambda: 1
+    assert alloc.run_once()["added"] == ["a"]
+    (tmp_path / "2").mkdir()
+    alloc, qb = setup(tmp_path / "2", {"a": 1}, {"a": 1}, max_storage=100 * GB)
+    alloc.disk_free = alloc.state_free = lambda: None   # mounts that report no size
+    assert alloc.run_once()["added"] == ["a"]

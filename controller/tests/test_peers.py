@@ -47,23 +47,42 @@ weird      {A2}  sometimes
 
 # ------------------------------------------------------------ manifest checks
 def test_parse_keeps_only_checked_fields():
-    items = [{"ih": V1, "size": 10, "kind": "kiwix", "keep": True, "cid": CID, "name": "x"},
-             {"ih2": V2, "size": 5, "kind": "evil"},
-             {"ih": "ZZ", "size": 1}, {"ih": "3" * 40, "size": -1}, {"ih": "4" * 40, "size": True},
-             "junk"]
+    items = [{"ih": V1, "size": 10, "kind": "kiwix", "keep": True, "cid": CID},
+             {"ih2": V2, "size": 5},
+             {"ih": V1, "size": 10},                                   # listed twice
+             {"ih": "3" * 40, "size": 1, "name": "x"},                 # field we never write
+             {"ih": "4" * 40, "size": 1, "kind": "evil"},
+             {"ih": "ZZ", "ih2": "5" * 64, "size": 1},                 # one bad hash spoils it
+             {"ih": "6" * 40, "size": -1}, {"ih": "7" * 40, "size": True},
+             {"ih": "8" * 40, "size": 1, "keep": "yes"}, "junk"]
     kits = [{"kit": "alexandria-seed-v1", "magnet": f"magnet:?xt=urn:btih:{V1}", "cid": CID,
              "manifest_sha256": "f" * 64},
+            {"kit": "unpinned", "magnet": f"magnet:?xt=urn:btih:{V1}", "cid": None,
+             "manifest_sha256": None},
             {"kit": "../../etc", "magnet": "x"},
-            {"kit": "k2", "magnet": "javascript:alert(1)", "cid": "../x", "manifest_sha256": "no"}]
+            {"kit": "k2", "magnet": "javascript:alert(1)"}]
     out = peers.parse(doc(items=items, kits=kits), A1, NOW)
     assert out["items"] == [
         {"ih": V1, "ih2": None, "size": 10, "kind": "kiwix", "keep": True, "cid": CID},
         {"ih": None, "ih2": V2, "size": 5, "kind": "torrent", "keep": False, "cid": None}]
-    assert out["skipped"] == 4
-    assert out["kits"] == [
-        {"kit": "alexandria-seed-v1", "magnet": f"magnet:?xt=urn:btih:{V1}", "cid": CID,
-         "manifest_sha256": "f" * 64},
-        {"kit": "k2", "magnet": None, "cid": None, "manifest_sha256": None}]
+    assert out["skipped"] == 10
+    assert [k["kit"] for k in out["kits"]] == ["alexandria-seed-v1", "unpinned"]
+
+
+def test_too_many_bad_entries_refuse_the_whole_manifest():
+    good = [{"ih": f"{n:040x}", "size": 1} for n in range(500)]
+    bad = [{"ih": "x", "size": 1}] * (peers.MAX_BAD + 1)
+    with pytest.raises(peers.BadManifest, match="malformed"):
+        peers.parse(doc(items=good + bad), A1, NOW)
+    # 1% of a long list may be bad
+    good = [{"ih": f"{n:040x}", "size": 1} for n in range(3000)]
+    assert peers.parse(doc(items=good + bad), A1, NOW)["skipped"] == peers.MAX_BAD + 1
+
+
+def test_deep_nesting_is_refused_not_crashing():
+    data = b'{"schema":"' + manifest.SCHEMA.encode() + b'","items":' + b"[" * 200_000 + b"]" * 200_000 + b"}"
+    with pytest.raises(peers.BadManifest, match="nested too deep"):
+        peers.parse(data, A1, NOW)
 
 
 @pytest.mark.parametrize("data, why", [
@@ -71,6 +90,8 @@ def test_parse_keeps_only_checked_fields():
     (b"[1]", "not a JSON object"),
     (doc(schema="other"), "unknown schema"),
     (doc(node=A2), "another node"),
+    (doc(node=None), "names no node"),
+    (doc(extra_field=1), "unknown field"),
     (doc(updated=NOW + 3 * 86400), "future"),
     (doc(items={"a": 1}), "not a list"),
     (doc(items=[{"ih": V1, "size": 1}] * (peers.MAX_ITEMS + 1)), "too many"),
@@ -113,7 +134,7 @@ def test_read_store_and_keep_last_good(kubo):
     r, db = reader(kubo, clock)
     cid = put(kubo, A1, doc(kits=[{"kit": "k", "magnet": f"magnet:?xt=urn:btih:{V1}"}]))
     p = [peers.Peer("friend", A1, "mirror"), peers.Peer("gone", A2)]
-    assert r.read_all(p) == {"ok": ["friend"], "failed": ["gone"]}
+    assert r.read_all(p) == {"ok": ["friend"], "failed": ["gone"], "waiting": []}
     row = db.get_peer(A1)
     assert row["cid"] == cid and row["items"] == 1 and row["bytes"] == 10 and row["trust"] == "mirror"
     assert json.loads(row["kits"])[0]["kit"] == "k"
@@ -146,6 +167,7 @@ def test_older_manifest_is_refused(kubo):
     put(kubo, A1, doc(updated=NOW - 60))
     r.read_all([peers.Peer("friend", A1)])
     put(kubo, A1, doc(updated=NOW - 7200, items=[]))           # a replayed old record
+    clock["t"] += 3600
     assert r.read_all([peers.Peer("friend", A1)])["failed"] == ["friend"]
     assert db.get_peer(A1)["items"] == 1
 
@@ -347,3 +369,81 @@ def test_kit_from_mirror_is_checked_and_stopped_if_wrong(tmp_path):
     assert alloc.db.get(bad)["hold"] == "kit check failed"
     assert not qb.items[good]["state"].startswith("stopped")
     assert alloc.run_once()["restarted"] == []                # a failed kit isn't restarted
+
+
+# ------------------------------------------------------------ limits on reading peers
+def test_resolve_is_one_step_and_must_reach_a_cid(kubo):
+    clock = {"t": NOW}
+    r, db = reader(kubo, clock)
+    kubo.records[A1] = f"/ipns/{A2}"                 # points to another node's name
+    put(kubo, A2, doc(node=A2))
+    assert r.read_all([peers.Peer("friend", A1)])["failed"] == ["friend"]
+    assert "not a CID" in db.get_peer(A1)["error"]
+    assert ("name/resolve", {"arg": f"/ipns/{A1}", "recursive": "false", "nocache": "true"}) \
+        in kubo.calls
+
+
+def test_reads_per_cycle_and_interval(kubo):
+    clock = {"t": NOW}
+    r, db = reader(kubo, clock, max_reads=2, interval=3600)
+    listed = []
+    for n, a in enumerate((A1, A2, A3, A4)):
+        put(kubo, a, doc(node=a))
+        listed.append(peers.Peer(f"p{n}", a))
+    first = r.read_all(listed)
+    assert first["ok"] == ["p0", "p1"] and first["waiting"] == ["p2", "p3"]
+    clock["t"] += 60                                  # next cycle: the two not read yet go first
+    second = r.read_all(listed)
+    assert second["ok"] == ["p2", "p3"] and second["waiting"] == ["p0", "p1"]
+    clock["t"] += 60                                  # nobody is due again yet
+    assert r.read_all(listed)["ok"] == []
+    clock["t"] += 3600
+    assert r.read_all(listed)["ok"] == ["p0", "p1"]
+
+
+def test_failing_peer_backs_off(kubo):
+    clock = {"t": NOW}
+    r, db = reader(kubo, clock, interval=3600)
+    gone = [peers.Peer("gone", A1)]
+    tries = []
+    for _ in range(12):                               # 12 hourly cycles
+        if r.read_all(gone)["failed"]:
+            tries.append((clock["t"] - NOW) // 3600)
+        clock["t"] += 3600
+    assert tries == [0, 1, 3, 7]                      # waits 1, 2, 4 hours...
+    assert db.get_peer(A1)["fails"] == 4
+    assert r.wait({"fails": 40}) == peers.MAX_BACKOFF  # ...never more than a day
+    put(kubo, A1, doc())                              # back online: back to normal
+    clock["t"] = NOW + 7 * 3600 + peers.MAX_BACKOFF
+    assert r.read_all(gone)["ok"] == ["gone"] and db.get_peer(A1)["fails"] == 0
+
+
+def test_total_items_cap_keeps_last_good(kubo):
+    clock = {"t": NOW}
+    r, db = reader(kubo, clock, max_total_items=3)
+    put(kubo, A1, doc(items=[{"ih": f"{n:040x}", "size": 1} for n in range(2)]))
+    put(kubo, A2, doc(node=A2, items=[{"ih": f"{n:040x}", "size": 1} for n in range(5, 7)]))
+    out = r.read_all([peers.Peer("a", A1), peers.Peer("b", A2)])
+    assert out["ok"] == ["a"] and out["failed"] == ["b"]
+    assert "PEER_MAX_TOTAL_ITEMS" in db.get_peer(A2)["error"]
+    assert db.peer_item_count() == 2
+    # a's own new, longer list counts against the others only
+    put(kubo, A1, doc(items=[{"ih": f"{n:040x}", "size": 1} for n in range(3)]))
+    clock["t"] += 4 * 3600
+    assert r.read_all([peers.Peer("a", A1)])["ok"] == ["a"] and db.peer_item_count() == 3
+
+
+def test_old_database_gets_the_fails_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("CREATE TABLE peers (address TEXT PRIMARY KEY, name TEXT, trust TEXT, "
+                      "cid TEXT, updated REAL, items INTEGER, bytes INTEGER, kits TEXT, "
+                      "last_ok_at REAL, last_try_at REAL, error TEXT);"
+                      f"INSERT INTO peers(address, name) VALUES('{A1}', 'friend');")
+    old.commit()
+    old.close()
+    db = StateDB(str(path))
+    assert db.get_peer(A1)["fails"] == 0
+    db.close()
+    assert StateDB(str(path)).get_peer(A1)["name"] == "friend"     # opening again is fine

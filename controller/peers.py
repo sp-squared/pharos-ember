@@ -6,11 +6,30 @@ peers.txt (next to feeds.txt) lists the nodes this one reads, one per line:
     friend-pc       k51qzi5uqu5d...                                         coverage
     library-box     k51qzi5uqu5d...                                         mirror
 
-Each cycle the controller resolves every address through Kubo (IPNS records
-are signed by the node's key, so a manifest can't be forged), reads the
-manifest it points to, checks it and keeps it in its database. A peer that
-can't be reached keeps its last good manifest; after PEER_STALE_DAYS without
-one it counts as stale.
+Each cycle the controller resolves addresses through Kubo, reads the
+manifest each one points to, checks it and keeps it in its database. A peer
+that can't be reached keeps its last good manifest; after PEER_STALE_DAYS
+without one it counts as stale.
+
+Who wrote a manifest: the address in peers.txt is the node's public key.
+Kubo accepts an IPNS record only with a valid signature from that key, and
+the CID it points to is the hash of the manifest's bytes, so nobody else can
+publish under the address or change what it points to. The address is
+resolved one step only (not through another IPNS name), so the record must
+be signed by exactly the key you listed and point straight at a manifest,
+and the manifest must name that same address as its `node`.
+
+Limits, so a broken or hostile node can't flood this one:
+- a manifest over PEER_MAX_MB (4) is refused while it downloads;
+- the manifest must have exactly the fields this version writes; up to 10
+  malformed entries (or 1%) are skipped, more and the whole manifest is
+  refused, since a real node never writes them;
+- at most PEER_READS_PER_CYCLE (20) nodes are read per cycle, the ones read
+  longest ago first, and none more often than PEER_READ_INTERVAL_MINUTES (55);
+- a node that keeps failing is tried less often: after the second failure
+  in a row the wait doubles each time, up to a day;
+- all peers' lists together hold at most PEER_MAX_TOTAL_ITEMS (200,000)
+  entries; a list that would go over is refused and the last good one kept.
 
 This stage only reads and records. Nothing a peer lists is ever downloaded
 here. The trust column is stored for the next stages: `coverage` (the
@@ -38,6 +57,12 @@ MAX_PEERS = 100
 MAX_ITEMS = 50_000
 MAX_KITS = 1_000
 MAX_SIZE = 2 ** 50                     # 1 PiB: no single torrent is bigger
+MAX_BAD = 10                           # malformed entries skipped before refusing...
+MAX_BAD_SHARE = 0.01                   # ...or this share of them, whichever is more
+MAX_BACKOFF = 86400                    # a failing peer is tried at least once a day
+TOP_FIELDS = {"schema", "node", "updated", "items", "kits"}
+ITEM_FIELDS = {"ih", "ih2", "size", "kind", "keep", "cid"}
+KIT_FIELDS = {"kit", "magnet", "cid", "manifest_sha256"}
 
 _ADDRESS = re.compile(r"^k[0-9a-z]{50,70}$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -108,19 +133,63 @@ def _time(value) -> float:
         raise BadManifest("`updated` is not a UTC time") from exc
 
 
+def _item(it) -> dict | None:
+    """One checked item, or None when anything in it is malformed."""
+    if not isinstance(it, dict) or not set(it) <= ITEM_FIELDS:
+        return None
+    ih, ih2, size = it.get("ih"), it.get("ih2"), it.get("size")
+    kind, keep, cid = it.get("kind", "torrent"), it.get("keep", False), it.get("cid")
+    if ih is not None and not (isinstance(ih, str) and _HEX40.match(ih)):
+        return None
+    if ih2 is not None and not (isinstance(ih2, str) and _HEX64.match(ih2)):
+        return None
+    if not (ih or ih2):
+        return None
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= MAX_SIZE:
+        return None
+    if kind not in KINDS or not isinstance(keep, bool):
+        return None
+    if cid is not None and not (isinstance(cid, str) and _CID.match(cid)):
+        return None
+    return {"ih": ih, "ih2": ih2, "size": size, "kind": kind, "keep": keep, "cid": cid}
+
+
+def _kit(k) -> dict | None:
+    """One checked seed kit entry, or None when anything in it is malformed.
+    cid and manifest_sha256 may be null (a kit not pinned in IPFS)."""
+    if not isinstance(k, dict) or not set(k) <= KIT_FIELDS:
+        return None
+    name, mag, cid, sha = k.get("kit"), k.get("magnet"), k.get("cid"), k.get("manifest_sha256")
+    if not isinstance(name, str) or not _KIT.match(name):
+        return None
+    if mag is not None and not (isinstance(mag, str) and len(mag) <= 2000
+                                and mag.startswith("magnet:?xt=urn:bt")):
+        return None
+    if cid is not None and not (isinstance(cid, str) and _CID.match(cid)):
+        return None
+    if sha is not None and not (isinstance(sha, str) and _HEX64.match(sha)):
+        return None
+    return {"kit": name, "magnet": mag, "cid": cid, "manifest_sha256": sha}
+
+
 def parse(data: bytes, address: str, now: float) -> dict:
-    """Check a peer's manifest and keep only the fields this node uses.
-    Raises BadManifest with the reason."""
+    """Check a peer's manifest strictly and keep only the fields this node
+    uses. Raises BadManifest with the reason."""
     try:
         m = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise BadManifest("not JSON") from exc
+    except RecursionError as exc:          # "[[[[..." nested deeper than Python allows
+        raise BadManifest("JSON nested too deep") from exc
     if not isinstance(m, dict):
         raise BadManifest("not a JSON object")
     if m.get("schema") != manifest.SCHEMA:
         raise BadManifest(f"unknown schema {str(m.get('schema'))[:60]!r}")
-    if m.get("node") not in (None, address):
-        raise BadManifest("it names another node")
+    extra = set(m) - TOP_FIELDS
+    if extra:
+        raise BadManifest(f"unknown field {sorted(extra)[0][:40]!r}")
+    if m.get("node") != address:
+        raise BadManifest("it names another node" if m.get("node") else "it names no node")
     updated = _time(m.get("updated"))
     if updated > now + 86400:
         raise BadManifest("its time is in the future")
@@ -129,83 +198,99 @@ def parse(data: bytes, address: str, now: float) -> dict:
         raise BadManifest("items or kits is not a list")
     if len(raw_items) > MAX_ITEMS or len(raw_kits) > MAX_KITS:
         raise BadManifest("too many items")
-    items, skipped = {}, 0
-    for it in raw_items:
-        if not isinstance(it, dict):
+    items, kits, skipped = {}, {}, 0
+    for raw in raw_items:
+        it = _item(raw)
+        key = it and (it["ih"] or it["ih2"])
+        if it is None or key in items:     # malformed, or listed twice
             skipped += 1
             continue
-        ih, ih2, size = it.get("ih"), it.get("ih2"), it.get("size")
-        ih = ih if isinstance(ih, str) and _HEX40.match(ih) else None
-        ih2 = ih2 if isinstance(ih2, str) and _HEX64.match(ih2) else None
-        if not (ih or ih2) or not isinstance(size, int) or isinstance(size, bool) \
-                or not 0 <= size <= MAX_SIZE:
+        items[key] = it
+    for raw in raw_kits:
+        k = _kit(raw)
+        if k is None or k["kit"] in kits:
             skipped += 1
             continue
-        cid = it.get("cid")
-        items[ih or ih2] = {
-            "ih": ih, "ih2": ih2, "size": size,
-            "kind": it.get("kind") if it.get("kind") in KINDS else "torrent",
-            "keep": it.get("keep") is True,
-            "cid": cid if isinstance(cid, str) and _CID.match(cid) else None,
-        }
-    kits = []
-    for k in raw_kits:
-        if not isinstance(k, dict) or not isinstance(k.get("kit"), str) or not _KIT.match(k["kit"]):
-            continue
-        mag, cid, sha = k.get("magnet"), k.get("cid"), k.get("manifest_sha256")
-        kits.append({
-            "kit": k["kit"],
-            "magnet": mag if isinstance(mag, str) and len(mag) <= 2000
-            and mag.startswith("magnet:?xt=urn:bt") else None,
-            "cid": cid if isinstance(cid, str) and _CID.match(cid) else None,
-            "manifest_sha256": sha if isinstance(sha, str) and _HEX64.match(sha) else None,
-        })
-    return {"updated": updated, "items": list(items.values()), "kits": kits, "skipped": skipped}
+        kits[k["kit"]] = k
+    if skipped > max(MAX_BAD, MAX_BAD_SHARE * (len(raw_items) + len(raw_kits))):
+        raise BadManifest(f"{skipped} malformed or repeated entries")
+    return {"updated": updated, "items": list(items.values()), "kits": list(kits.values()),
+            "skipped": skipped}
 
 
 class PeerReader:
     def __init__(self, kubo: Kubo, db, now, max_bytes: int = 4 * 1024 * 1024,
-                 timeout: float = 60, own_address=lambda: None):
+                 timeout: float = 60, own_address=lambda: None, max_reads: int = 20,
+                 interval: float = 55 * 60, max_total_items: int = 200_000):
         self.kubo, self.db, self.now = kubo, db, now
         self.max_bytes, self.timeout, self.own_address = max_bytes, timeout, own_address
+        self.max_reads, self.interval, self.max_total_items = max_reads, interval, max_total_items
+
+    def wait(self, row: dict | None) -> float:
+        """Seconds to leave between two tries of this peer: the interval, then
+        doubled for each failure in a row after the first, up to a day."""
+        fails = (row or {}).get("fails") or 0
+        if fails <= 1:
+            return self.interval
+        return min(self.interval * 2 ** min(fails - 1, 16), max(MAX_BACKOFF, self.interval))
 
     def read_all(self, peers: list[Peer]) -> dict:
-        """Read every peer once; drop peers no longer in peers.txt.
-        Returns {"ok": [...names], "failed": [...names]}."""
+        """Read the peers that are due, at most max_reads of them, longest
+        waiting first; drop peers no longer in peers.txt. Returns
+        {"ok": [...names], "failed": [...], "waiting": [...]}."""
         own = self.own_address()
         listed = [p for p in peers if p.address != own]
         self.db.forget_peers_except({p.address for p in listed})
-        result = {"ok": [], "failed": []}
+        now = self.now()
+        due, result = [], {"ok": [], "failed": [], "waiting": []}
         for p in listed:
+            row = self.db.get_peer(p.address)
+            last = (row or {}).get("last_try_at")
+            if last is not None and now - last < self.wait(row):
+                result["waiting"].append(p.name)
+            else:
+                due.append((last or 0, p))
+        due.sort(key=lambda d: d[0])
+        for n, (_, p) in enumerate(due):
+            if n >= self.max_reads:
+                result["waiting"].append(p.name)
+                continue
             ok = self.read_one(p)
             result["ok" if ok else "failed"].append(p.name)
         return result
+
+    def _fail(self, p: Peer, why: str) -> bool:
+        row = self.db.get_peer(p.address) or {}
+        self.db.upsert_peer(p.address, error=why[:300], fails=(row.get("fails") or 0) + 1)
+        log.warning("peer %s: %s", p.name, why)
+        return False
 
     def read_one(self, p: Peer) -> bool:
         now = self.now()
         self.db.upsert_peer(p.address, name=p.name, trust=p.trust, last_try_at=now)
         try:
-            path = self.kubo.resolve(p.address, timeout=self.timeout)
+            # one step only: the record signed by this exact key must point at a CID
+            path = self.kubo.resolve(p.address, timeout=self.timeout, recursive=False)
             cid = path.removeprefix("/ipfs/")
-            if not _CID.match(cid):
+            if not path.startswith("/ipfs/") or not _CID.match(cid):
                 raise BadManifest(f"points to {path[:80]!r}, not a CID")
             row = self.db.get_peer(p.address)
             if row and row["cid"] == cid and row["last_ok_at"]:
-                self.db.upsert_peer(p.address, last_ok_at=now, error=None)   # unchanged
+                self.db.upsert_peer(p.address, last_ok_at=now, error=None, fails=0)   # unchanged
                 return True
             parsed = parse(self.kubo.cat(path, self.max_bytes, timeout=self.timeout),
                            p.address, now)
         except (KuboError, BadManifest) as exc:
-            self.db.upsert_peer(p.address, error=str(exc)[:300])
-            log.warning("peer %s: %s", p.name, exc)
-            return False
+            return self._fail(p, str(exc))
         if row and row["updated"] and parsed["updated"] < row["updated"]:
-            self.db.upsert_peer(p.address, error="published an older manifest than before; kept the newer")
-            log.warning("peer %s published an older manifest than before; kept the newer", p.name)
-            return False
+            return self._fail(p, "published an older manifest than before; kept the newer")
+        others = self.db.peer_item_count(exclude=p.address)
+        if others + len(parsed["items"]) > self.max_total_items:
+            return self._fail(p, f"its {len(parsed['items'])} items would put all peers' lists over "
+                                 f"PEER_MAX_TOTAL_ITEMS ({self.max_total_items}); kept its last good list")
         self.db.replace_peer_items(p.address, parsed["items"])
         self.db.upsert_peer(p.address, cid=cid, updated=parsed["updated"], last_ok_at=now,
-                            error=None, items=len(parsed["items"]),
+                            error=None, fails=0, items=len(parsed["items"]),
                             bytes=sum(i["size"] for i in parsed["items"]),
                             kits=json.dumps(parsed["kits"]))
         log.info("peer %s: %d item(s), %d seed kit(s)%s", p.name, len(parsed["items"]),
