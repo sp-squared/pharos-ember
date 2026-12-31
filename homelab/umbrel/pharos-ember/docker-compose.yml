@@ -1,0 +1,280 @@
+# Pharos Ember for umbrelOS: the stack of homelab/compose.yaml in Umbrel's
+# app format. umbrelOS has no settings form, so the VPN comes from a WireGuard
+# config file the user puts in Downloads/pharos-ember/vpn/wg0.conf with the
+# Files app, and the qBittorrent password and Torznab key come from Umbrel's
+# per-app secrets. Without wg0.conf Gluetun doesn't start, and nothing that
+# shares does either. See homelab/README.md.
+
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: pharos-ember_torznab_1
+      APP_PORT: 9090
+      PROXY_AUTH_ADD: "true"
+      PROXY_AUTH_WHITELIST: "/api*"
+
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - VPN_INTERFACE=tun0
+    ports:
+      - 9192:8080
+      - 9193:8082
+    volumes:
+      - ${APP_DATA_DIR}/data/gluetun:/gluetun
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember/vpn:/gluetun/wireguard:ro
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 3m
+      retries: 3
+    restart: on-failure
+
+  setup:
+    image: ghcr.io/sp-squared/pharos-ember-controller:0.1.0
+    command:
+      - /bin/sh
+      - -c
+      - |
+        if [ -d /config ] && [ ! -e /config/feeds.txt ]; then
+        cat > /config/feeds.txt <<'PHAROS_FEEDS'
+        # Sources the allocator seeds from. One per line; `#` starts a comment.
+        # Put `keep ` in front of a line to pin what it yields (added first, never pruned).
+        # Only list openly licensed or public-domain collections.
+        #
+        #   https://.../file.torrent         one torrent
+        #   magnet:?xt=urn:btih:...          one magnet link
+        #   https://.../feed                 RSS, Atom or OPDS feed of torrents (Kiwix catalog works)
+        #   https://.../list.txt             plain list of .torrent links
+        #   ia:<identifier>                  one Internet Archive item
+        #   ia-search:<query>                Internet Archive advanced-search query
+
+        # Kiwix: English ZIMs from the official catalog (Wikimedia projects, Gutenberg, etc.)
+        https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+
+        # Internet Archive: Project Gutenberg public-domain texts
+        ia-search:collection:gutenberg AND mediatype:texts
+
+        # Seed kits (seed-kits/README.md) are added by seed-kits/seedkit.py, not here.
+        # On another node, pin a kit with its magnet link:
+        # keep magnet:?xt=urn:btih:...
+
+        # Example of a pinned book you always want offline (pick a real file from
+        # https://download.kiwix.org/zim/ and add .torrent to its name):
+        # keep https://download.kiwix.org/zim/wikibooks/<file>.zim.torrent
+        PHAROS_FEEDS
+        chown "$${PUID:-1000}:$${PGID:-1000}" /config/feeds.txt || true
+        echo "setup: wrote a starting feeds.txt; edit it to choose what this node seeds"
+        fi
+        exec python qbit_preseed.py /qbit-config
+    environment:
+      - QBIT_USER=admin
+      - QBIT_PASS=${APP_PASSWORD}
+      - PUID=1000
+      - PGID=1000
+    volumes:
+      - ${APP_DATA_DIR}/data/qbittorrent:/qbit-config
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember/settings:/config
+    restart: "no"
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:5.3.2_v2.1.3-ls497@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+      setup:
+        condition: service_completed_successfully
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - WEBUI_PORT=8080
+    volumes:
+      - ${APP_DATA_DIR}/data/qbittorrent:/config
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: on-failure
+
+  archive-controller:
+    image: ghcr.io/sp-squared/pharos-ember-controller:0.1.0
+    network_mode: "service:gluetun"
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+    environment:
+      - QBIT_URL=http://localhost:8080
+      - QBIT_USER=admin
+      - QBIT_PASS=${APP_PASSWORD}
+      - MAX_STORAGE_GB=500
+      - MIN_FREE_GB=20
+      - CATEGORY=archive-seed
+      - STATE_FILE=/data/state.json
+      - PUID=1000
+      - PGID=1000
+    volumes:
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/downloads
+      - ${APP_DATA_DIR}/data/controller:/data
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember/settings:/config
+    restart: on-failure
+
+  kiwix-reader:
+    image: ghcr.io/kiwix/kiwix-serve:4.0.0@sha256:7fb50a2b81e5806c63393c51d5777c71f18611b099ce90695e5cb973447a4ee3
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Runs kiwix-serve on every finished .zim under ZIM_DIR and restarts it when
+        # that set of files changes. Passing the files directly works on kiwix-serve
+        # 3.x and 4.x alike (4.0 dropped the old library.xml format).
+        # Partial downloads never appear here: qBittorrent keeps them in incomplete/.
+        set -u
+        ZIM_DIR=$${ZIM_DIR:-/data/complete}
+        PORT=$${PORT:-8080}
+        CHECK=$${CHECK_SECONDS:-60}
+        pid=""
+
+        log() { echo "$$(date '+%Y-%m-%d %H:%M:%S') reader: $$*"; }
+        zims() { find "$$ZIM_DIR" -type f -name '*.zim' 2>/dev/null | sort; }
+        stop() { [ -n "$$pid" ] && kill "$$pid" 2>/dev/null && wait "$$pid" 2>/dev/null; pid=""; }
+        trap 'stop; exit 0' TERM INT
+
+        while :; do
+          current=$$(zims)
+          if [ -z "$$current" ]; then
+            log "no finished .zim files in $$ZIM_DIR yet; checking again in $${CHECK}s (EPUBs and other books open from the search page on port 9090)"
+          else
+            set --
+            while IFS= read -r f; do set -- "$$@" "$$f"; done <<LIST
+        $$current
+        LIST
+            log "serving $$# ZIM file(s) on port $$PORT"
+            kiwix-serve --port="$$PORT" "$$@" &
+            pid=$$!
+          fi
+          # wait until the set of books changes, or kiwix-serve stops
+          while :; do
+            sleep "$$CHECK" &
+            wait $$!
+            if [ -n "$$pid" ] && ! kill -0 "$$pid" 2>/dev/null; then
+              log "kiwix-serve stopped; starting it again"; pid=""; break
+            fi
+            [ "$$(zims)" = "$$current" ] || { log "books changed; reloading"; stop; break; }
+          done
+        done
+    environment:
+      - ZIM_DIR=/data/complete
+      - CHECK_SECONDS=60
+    depends_on:
+      archive-controller:
+        condition: service_healthy
+    ports:
+      - 9191:8080
+    volumes:
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/data:ro
+    restart: on-failure
+
+  ipfs:
+    image: ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        cat > /container-init.d/050-pharos-ember.sh <<'PHAROS_INIT'
+        #!/bin/sh
+        # Pharos Ember settings for Kubo. The kubo image runs this from
+        # /container-init.d on every start, before the daemon, so edits here take
+        # effect with `docker compose restart ipfs`.
+        set -e
+
+        # The gateway moves to 8082: Kubo shares gluetun's network with qBittorrent,
+        # whose WebUI already has 8080. Compose publishes both ports on 127.0.0.1 only.
+        ipfs config Addresses.Gateway /ip4/0.0.0.0/tcp/8082
+        ipfs config Addresses.API /ip4/0.0.0.0/tcp/5001
+
+        # Seed kits are added by reference (filestore): Kubo reads their blocks from
+        # the library files instead of keeping a second copy.
+        ipfs config --json Experimental.FilestoreEnabled true
+
+        # Behind the VPN there is no LAN to find peers on.
+        ipfs config --json Discovery.MDNS.Enabled false
+
+        # The same CIDs as seed-kits/seedkit.py for anything added through the WebUI
+        # or `ipfs add` too (IPIP-499's unixfs-v1-2025: CIDv1, raw leaves, 1 MiB chunks).
+        # Applied once: each apply also leaves a backup copy of the config.
+        if [ "$$(ipfs config Import.UnixFSChunker 2>/dev/null)" != "size-1048576" ]; then
+          ipfs config profile apply unixfs-v1-2025 >/dev/null
+        fi
+
+        # Keep a home PC's share small: memory for Kubo's peer connections.
+        ipfs config Swarm.ResourceMgr.MaxMemory "$${IPFS_MAX_MEMORY:-512MB}"
+
+        # Kubo shares Gluetun's network namespace. If Gluetun restarts outside Compose
+        # (docker restart, a crash, Docker Desktop restarting), Kubo is left in the old
+        # namespace with only loopback: Kubo's own healthcheck still passes, but the
+        # host's published ports 5001 and 8082 point into Gluetun's new namespace where
+        # nothing listens (the WebUI can still load from cache and then blame CORS).
+        # When our namespace loses its default route, shut down the daemon so Docker's
+        # `restart: unless-stopped` policy restarts the container on Gluetun's current
+        # namespace. Use `ipfs shutdown` rather than signalling PID 1, because this
+        # script runs as the unprivileged `ipfs` user while PID 1 (tini) is root.
+        (
+          missed=0
+          while sleep "$${IPFS_NET_CHECK_SECONDS:-15}"; do
+            if ip route show default 2>/dev/null | grep -q .; then
+              missed=0
+            else
+              missed=$$((missed + 1))
+              if [ "$$missed" -ge 4 ]; then
+                echo "ipfs: lost the shared network route for ~1 min (VPN gateway restarted?); restarting Kubo" >&2
+                if ipfs --api=/ip4/127.0.0.1/tcp/5001 shutdown; then
+                  exit 0
+                fi
+                missed=0
+              fi
+            fi
+          done
+        ) &
+        PHAROS_INIT
+        chmod 755 /container-init.d/050-pharos-ember.sh
+        exec /sbin/tini -- /usr/local/bin/start_ipfs daemon --migrate=true --agent-version-suffix=docker
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - IPFS_PROFILE=server
+      - IPFS_MAX_MEMORY=512MB
+      - GOMEMLIMIT=900MiB
+    volumes:
+      - ${APP_DATA_DIR}/data/ipfs:/data/ipfs
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/data/library:ro
+    restart: on-failure
+
+  torznab:
+    image: ghcr.io/sp-squared/pharos-ember-torznab:0.1.0
+    environment:
+      - API_KEY=${APP_SEED}
+      - PUID=1000
+      - PGID=1000
+      - LIBRARY_DIR=/library/complete
+      - READER_PORT=9191
+      - IPFS_GATEWAY_PORT=9193
+    volumes:
+      - ${APP_DATA_DIR}/data/torznab:/data
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/library:ro
+    restart: on-failure

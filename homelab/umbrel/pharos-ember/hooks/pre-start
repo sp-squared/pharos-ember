@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Runs before the app starts: makes the app's folders in Downloads, owned by
+# the user the Files app writes as, so wg0.conf can be dropped into vpn/.
+set -euo pipefail
+DIR="${UMBREL_ROOT}/data/storage/downloads/pharos-ember"
+mkdir -p "$DIR/vpn" "$DIR/settings" "$DIR/complete" "$DIR/incomplete"
+if [ ! -e "$DIR/vpn/README.txt" ]; then
+  cat > "$DIR/vpn/README.txt" <<'TXT'
+Put your VPN provider's WireGuard config file here, named wg0.conf, then
+restart Pharos Ember. Until it's here the app shares nothing.
+If the app's VPN check fails, remove the IPv6 address from the
+"Address =" line of wg0.conf and restart it again.
+TXT
+fi
+chown 1000:1000 "$DIR" "$DIR/vpn" "$DIR/settings" "$DIR/complete" "$DIR/incomplete" "$DIR/vpn/README.txt" || true
