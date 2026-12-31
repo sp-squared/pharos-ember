@@ -80,9 +80,9 @@ reads it every 60 seconds and sets qBittorrent's listening port. The provider
 can change the port when the tunnel reconnects. `docker logs
 alexandria-port-sync` shows each change.
 
-For the qBittorrent task: when port forwarding is on, port-sync owns
-`listen_port`. If `setup_qbittorrent.py` sets it back to `TORRENT_PORT`,
-port-sync puts the forwarded port back within a minute.
+When port forwarding is on, port-sync owns `listen_port`. If
+`setup_qbittorrent.py` sets it back to `TORRENT_PORT`, port-sync puts the
+forwarded port back within a minute.
 
 ## Remote access with Tailscale
 
@@ -109,34 +109,34 @@ the WebUI's "Enable Cross-Site Request Forgery (CSRF) protection" option.
 
 Either way, use `serve`, not `funnel`, so it stays on your tailnet.
 
-## The ts-exit error
+## Errors with a Tailscale container next to Gluetun
 
-The screenshot shows `Error response from daemon: failed to create ...` and
-the rest of the line is cut off, so the exact cause isn't visible. It came
-from a different Compose project (network `exclusion_default`, containers
-`vpn-gateway` and `ts-exit`), not from these files. To see the whole message:
+If `docker compose up` stops with `Error response from daemon: failed to
+create ...` and the line is cut off, see the whole message with:
 
 ```
-docker compose up ts-exit 2>&1 | tail -n 5
+docker compose up tailscale 2>&1 | tail -n 5
 ```
 
-Common causes for a Tailscale container next to Gluetun:
+Common causes:
 
-- `network_mode: service:vpn-gateway` together with `ports:` or `hostname:`
-  on the Tailscale service. Docker refuses both for a container on another
+- `network_mode: service:gluetun` together with `ports:` or `hostname:` on
+  the Tailscale service. Docker refuses both for a container on another
   container's network.
 - `/dev/net/tun` missing or the container lacking `NET_ADMIN` in kernel mode.
-  Userspace mode (`TS_USERSPACE=true`) needs neither.
-- A name that's already in use (`docker rm ts-exit` clears an old one).
+  Userspace mode (`TS_USERSPACE=true`, as in `tailscale/`) needs neither.
+- A container name that's already in use (`docker rm <name>` clears an old
+  one).
 
-If the goal of `ts-exit` was to make your other devices leave the internet
-through the VPN (a Tailscale exit node), that's a different setup from remote
-access. It means running Tailscale inside Gluetun's network, which runs into
-the firewall conflict above.
+Using a VPN container as a Tailscale *exit node* (so your other devices leave
+the internet through the VPN) is a different setup from remote access. It
+means running Tailscale inside the VPN container's network, which runs into
+the firewall conflict above, so keep it in its own Compose project, apart
+from this node, with its own WireGuard key.
 
-## Tested here, and what needs your machine
+## What has been tested
 
-Tested in the sandbox:
+Tested without a VPN account:
 - `docker compose config` merges this file with the current main file, with
   and without the Tailscale file. The novpn override still works on its own,
   and a missing `WIREGUARD_PRIVATE_KEY` stops `up` with a clear message.
@@ -146,7 +146,7 @@ Tested in the sandbox:
 - `verify-vpn.sh` with a fake `docker` command, for both a working kill switch
   and a leaking one.
 
-Needs your machine (no Docker daemon or VPN account here):
+Needs a real VPN account to check:
 - the tunnel coming up with your key
 - the forwarded port reaching qBittorrent
 - the leak and kill-switch checks

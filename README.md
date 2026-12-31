@@ -24,6 +24,8 @@ pharos-ember/
 ├── seed-kits/                kits of open works this node builds and seeds itself (see seed-kits/README.md)
 ├── ipfs/init.sh              Kubo (IPFS) settings, applied at every start (see ipfs/README.md)
 ├── LICENSE                   GNU AGPL-3.0
+├── CONTRIBUTING.md           tests and how to send changes
+├── SECURITY.md               reporting a security problem, keeping your node safe
 └── controller/               the automation controller (Python)
     ├── Dockerfile
     ├── requirements.txt
@@ -85,17 +87,33 @@ Keep `DATA_DIR=/mnt/external-drive/alexandria`. Make sure the drive is
 mounted before Docker starts (an `/etc/fstab` entry with `nofail`), or the
 containers will write into the empty mount point on your system disk.
 
-**Windows with Docker Desktop:** set `DATA_DIR` to a folder on the drive with
-forward slashes, for example `DATA_DIR=E:/alexandria`, and make sure that
-drive is shared under Docker Desktop → Settings → Resources → File sharing
-(the WSL 2 backend shares all drives by default). `PUID`/`PGID` can stay 1000.
-Run the commands below in PowerShell from this folder.
+**Windows with Docker Desktop:** in PowerShell, from this folder:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+Set `DATA_DIR` to a folder on a drive with room, with forward slashes, for
+example `DATA_DIR=E:/alexandria`. Keep it outside this repo folder and off a
+nearly full `C:` drive. Make sure that drive is shared under Docker Desktop →
+Settings → Resources → File sharing (the WSL 2 backend shares all drives by
+default). `PUID`/`PGID` can stay 1000. Run the commands below in PowerShell
+from this folder, in a plain PowerShell window rather than a VS Code terminal
+(see [Troubleshooting](#troubleshooting)).
+
+On both systems, set `TZ` to your own time zone (for example
+`Europe/Berlin`) and pick passwords and keys of your own; `.env.example` has
+none filled in.
 
 **VPN:** fill in `VPN_SERVICE_PROVIDER`, `WIREGUARD_PRIVATE_KEY` and
 `WIREGUARD_ADDRESSES` from your provider's WireGuard config. To seed rare
 torrents well you want incoming connections, which needs a provider that
-forwards a port (Proton VPN, PIA, PrivateVPN, Perfect Privacy); Mullvad no
-longer does. `.env` sets `COMPOSE_FILE`, so every `docker compose` command
+forwards a port (Proton VPN, PIA, PrivateVPN, Perfect Privacy). Mullvad
+works for the tunnel but stopped forwarding ports in 2023, so with Mullvad
+leave `VPN_PORT_FORWARDING=off`: you still seed, only to fewer peers. If you
+also use your VPN account elsewhere (on your router, say), make a separate
+WireGuard key for this node so the two don't knock each other off. `.env` sets `COMPOSE_FILE`, so every `docker compose` command
 also loads `gluetun/docker-compose.gluetun.yml`. `gluetun/NOTES.md` explains
 port forwarding, `gluetun/verify-vpn.sh` checks that traffic really leaves
 through the VPN, and `gluetun/tailscale/` adds optional remote access.
@@ -152,6 +170,67 @@ docker compose -f docker-compose.yml -f docker-compose.novpn.yml up -d --build
 
 This leaves Gluetun out and connects qBittorrent from your own address, with
 no kill switch. Use it to try the setup, then switch back.
+
+## Ports on your machine
+
+Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
+
+| Port | What | Setting |
+|---|---|---|
+| 8080 | qBittorrent WebUI | `WEBUI_BIND` |
+| 8081 | Kiwix reader (your books) | `READER_BIND` |
+| 8082 | IPFS gateway (Kubo) | `IPFS_GATEWAY_BIND` |
+| 5001 | Kubo API and WebUI, always local only | none |
+| 9090 | Torznab indexer for Prowlarr | `TORZNAB_BIND` |
+| `TORRENT_PORT` (6881) | BitTorrent, only without the VPN; behind Gluetun peers come in on the VPN's forwarded port | `TORRENT_PORT` |
+
+Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
+Gluetun's shared network, so the gateway here is on **8082**. Opening
+http://localhost:8080/ipfs/... reaches qBittorrent, not IPFS.
+
+## Troubleshooting
+
+**I changed `DATA_DIR` but the files still go to the old folder.** Running
+containers keep the mounts they were created with. After changing
+`DATA_DIR` (or any path in `.env`), recreate them:
+
+```bash
+docker compose up -d --force-recreate
+docker inspect alexandria-p2p --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'
+```
+
+The second line shows which folder qBittorrent really uses. If it still
+shows the old path, a variable in your shell is overriding `.env` (next
+item). `docker compose config` shows the values Compose will use.
+
+**Settings from `.env` leak into the shell, or into another project.**
+Compose gives variables set in your shell priority over `.env`. VS Code's
+Python extension can load `.env` into every new terminal
+(`"python.terminal.useEnvFile": true`), so that terminal then carries this
+node's `DATA_DIR`, `WIREGUARD_PRIVATE_KEY` and passwords into every command,
+including `docker compose` in other folders. Run Docker commands from a
+plain terminal, or turn that setting off and open a new terminal. Nothing in
+this repo needs it: the Python scripts read `.env` through `--env-file`.
+To check a shell, run `echo $DATA_DIR` (bash) or `echo $env:DATA_DIR`
+(PowerShell); it should print nothing.
+
+**Gluetun never becomes healthy.** `docker logs alexandria-vpn` shows why;
+usually the key or address in `.env` is wrong or already in use on another
+device. Compose waits up to 3 minutes before giving up on it.
+
+**No incoming peers.** Expected with Mullvad and other providers without
+port forwarding. With Proton VPN, check `docker logs alexandria-port-sync`
+for the forwarded port, and see `gluetun/NOTES.md`.
+
+**qBittorrent says "Unauthorized" or the controller logs `login failed`.**
+qBittorrent bans an address for a while after several wrong logins. Fix
+`QBIT_USER`/`QBIT_PASS` in `.env`, wait a few minutes, then run
+`docker compose up -d archive-controller`.
+
+**Shell scripts fail with `\r` or `not found` errors on Windows.** The repo
+keeps `.sh` files with Linux line endings (`.gitattributes`). If you copied
+the files some other way, re-clone with git, or set your editor to save
+them with LF endings.
 
 ## feeds.txt
 
@@ -235,9 +314,18 @@ python -m pytest seed-kits/tests -q
   left through the VPN, the setup script configured qBittorrent, and the
   Torznab catalog imported Gutenberg and Kiwix (82,000+ items).
 
-Not tested yet: the Gluetun VPN route (needs a VPN account), the
-`ghcr.io/kiwix/kiwix-serve` image itself (the test used kiwix-serve 3.5
-outside Docker), and the live Kiwix catalog and Internet Archive feeds.
+Not tested yet: port forwarding with a provider that offers it (the
+Windows test used Mullvad, which has none), Kubo through the real Gluetun
+tunnel, the `ghcr.io/kiwix/kiwix-serve` image itself (the test used
+kiwix-serve 3.5 outside Docker), and the controller on the live Kiwix
+catalog and Internet Archive feeds.
+
+## Contributing and security
+
+See `CONTRIBUTING.md` for how to run the tests and send changes, and
+`SECURITY.md` for how to report a security problem privately. Never paste
+your `.env`, a WireGuard key or a Tailscale key into an issue or pull
+request; if you do by accident, revoke the key with your provider.
 
 ## License
 
