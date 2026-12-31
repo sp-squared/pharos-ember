@@ -100,6 +100,13 @@ services:
       - PRUNE_SEEDERS=${PRUNE_SEEDERS:-10}
       - OVER_QUOTA_ACTION=${OVER_QUOTA_ACTION:-stop}
       - CATEGORY=${ARCHIVE_CATEGORY:-archive-seed}
+      # speed limits, applied to qBittorrent each time the controller starts
+      - QBIT_DOWNLOAD_LIMIT=${QBIT_DOWNLOAD_LIMIT:-0}
+      - QBIT_UPLOAD_LIMIT=${QBIT_UPLOAD_LIMIT:-0}
+      - QBIT_ALT_DOWNLOAD_LIMIT=${QBIT_ALT_DOWNLOAD_LIMIT:-0}
+      - QBIT_ALT_UPLOAD_LIMIT=${QBIT_ALT_UPLOAD_LIMIT:-0}
+      - QBIT_ALT_SCHEDULE=${QBIT_ALT_SCHEDULE:-}
+      - QBIT_ALT_DAYS=${QBIT_ALT_DAYS:-every_day}
       - STATE_FILE=/data/state.json
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}

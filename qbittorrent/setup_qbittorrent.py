@@ -16,6 +16,10 @@ What it does, through qBittorrent's Web API (v2):
      only manage their own categories, so they leave these torrents alone.
   5. Pins "no limit" on every torrent already in that category, so turning the
      global limits back on later can't stop them either.
+  6. Sets the download and upload speed limits from .env (QBIT_DOWNLOAD_LIMIT,
+     QBIT_UPLOAD_LIMIT, and slower limits for set hours with QBIT_ALT_*; see
+     controller/bandwidth.py). The controller applies the same limits each time
+     it starts, so this script is only needed to see or apply them right away.
 
 Only the Python standard library is used (3.8+), so it runs on the host
 (Linux, macOS or Windows) with no installs.
@@ -36,6 +40,11 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# The speed-limit settings are shared with the controller, which applies them
+# at every start; they live in controller/bandwidth.py (standard library only).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "controller"))
+import bandwidth  # noqa: E402
 
 TEMP_PASS_RE = re.compile(r"temporary password is provided for this session:\s*(\S+)")
 NO_LIMIT = -1          # per-torrent and global value for "no limit"
@@ -87,6 +96,7 @@ def build_config(args) -> dict:
         "port": int(get("TORRENT_PORT", "6881")),
         "interface": get("QBIT_BIND_INTERFACE"),    # e.g. tun0 behind Gluetun
         "max_downloads": int(get("QBIT_MAX_ACTIVE_DOWNLOADS", "5")),
+        "limits": bandwidth.preferences(get),        # speed limits; 0 = none
     }
     return cfg
 
@@ -126,6 +136,9 @@ def wanted_preferences(cfg: dict) -> dict:
         # the WebUI always asks for the password, also from this machine
         "bypass_local_auth": False,
     }
+    # download/upload speed limits from .env (bytes/s, 0 = no limit), with the
+    # optional schedule for the slower "alternative" limits
+    prefs.update(cfg["limits"])
     if cfg["interface"]:
         # second kill switch behind a VPN: only ever use this interface
         prefs["current_network_interface"] = cfg["interface"]
@@ -258,6 +271,11 @@ def apply_preferences(qb: Client, cfg: dict, check: bool, say) -> int:
             say(f"setting {key}: {have!r} -> {want!r}")
     for key in unsupported:
         say(f"(this qBittorrent version has no {key}; skipped)")
+    if any(k in changes for k in bandwidth.SCHEDULE_KEYS):
+        # qBittorrent ignores an hour sent without its minute, so send them all
+        wanted = wanted_preferences(cfg)
+        changes.update({k: wanted[k] for k in bandwidth.SCHEDULE_KEYS
+                        if k in wanted and k in current})
     if changes and not check:
         qb.set_preferences(changes)
         after = qb.preferences()
@@ -341,11 +359,12 @@ def main(argv=None) -> int:
         say(f"version {qb.call('GET', 'app/version').strip()}, "
             f"Web API {qb.call('GET', 'app/webapiVersion').strip()}")
         changed += apply_preferences(qb, cfg, args.check, say)
+        say(f"speed limits: {bandwidth.describe(cfg['limits'])}")
         changed += ensure_category(qb, cfg, args.check, say)
         changed += pin_no_limits(qb, cfg, args.check, say)
         if args.restart_stopped:
             changed += restart_stopped(qb, cfg, args.check, say)
-    except QbitError as exc:
+    except (QbitError, bandwidth.BandwidthError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if changed == 0:
