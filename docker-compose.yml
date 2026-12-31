@@ -1,10 +1,11 @@
 # New Alexandria node: seeds openly licensed and public-domain collections
 # over BitTorrent within a storage quota, through a VPN, and serves finished
-# Kiwix (.zim) books through a local reader. Settings live in .env.
+# Kiwix (.zim) books through a local reader; EPUBs and other books open from the
+# search page. Settings live in .env.
 #
 #   qBittorrent WebUI  http://localhost:8080   (published by gluetun)
-#   Kiwix reader       http://localhost:8081
-#   Search page        http://localhost:9090   (catalog + books on this node)
+#   Kiwix reader       http://localhost:8081   (.zim books only)
+#   Search page        http://localhost:9090   (catalog + books on this node; reads EPUBs)
 #   Torznab indexer    http://localhost:9090/api   (add to Prowlarr, see torznab/README.md)
 #   IPFS WebUI         http://localhost:5001/webui   (Kubo, published by gluetun)
 #   IPFS gateway       http://localhost:8082/ipfs/<cid>

@@ -17,13 +17,13 @@ trap 'stop; exit 0' TERM INT
 while :; do
   current=$(zims)
   if [ -z "$current" ]; then
-    log "no finished books in $ZIM_DIR yet; checking again in ${CHECK}s"
+    log "no finished .zim files in $ZIM_DIR yet; checking again in ${CHECK}s (EPUBs and other books open from the search page on port 9090)"
   else
     set --
     while IFS= read -r f; do set -- "$@" "$f"; done <<LIST
 $current
 LIST
-    log "serving $# book(s) on port $PORT"
+    log "serving $# ZIM file(s) on port $PORT"
     kiwix-serve --port="$PORT" "$@" &
     pid=$!
   fi

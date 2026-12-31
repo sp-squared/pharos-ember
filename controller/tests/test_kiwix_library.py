@@ -46,7 +46,7 @@ def test_library_lists_finished_zims(tmp_path):
     (tmp_path / "complete" / "notes.txt").write_text("x")
     (tmp_path / "complete" / "fake.zim").write_bytes(b"not a zim at all, really not" * 3)
     lib = tmp_path / "library.xml"
-    assert kiwix_library.refresh(str(lib), str(tmp_path / "complete")) == 2
+    assert kiwix_library.refresh(str(lib), str(tmp_path / "complete")) == 1   # fake.zim not counted
     books = ET.parse(lib).getroot().findall("book")
     assert len(books) == 1                                  # fake.zim skipped
     b = books[0].attrib

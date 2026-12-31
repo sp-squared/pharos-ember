@@ -108,6 +108,19 @@ def book_url(path: str, download: bool = False) -> str:
     return url + "?download=1" if download else url
 
 
+def read_url(path: str, chapter: int | None = None) -> str:
+    url = "/read/" + urllib.parse.quote(path)
+    return url if chapter is None else f"{url}?ch={chapter}"
+
+
+def epub_member_url(path: str, member: str) -> str:
+    return "/epub/" + urllib.parse.quote(path) + "/" + urllib.parse.quote(member)
+
+
+def is_epub(name: str) -> bool:
+    return name.lower().endswith(".epub")
+
+
 def link(href: str, text: str) -> str:
     return f'<a href="{esc(href)}">{esc(text)}</a>' if href else ""
 
@@ -120,12 +133,15 @@ class Links:
 
 
 def open_url(e: dict, links: Links) -> str:
-    """Where a book opens: a ZIM in the Kiwix reader, a folder as a listing, a file as itself."""
+    """Where a book opens: a ZIM in the Kiwix reader, an EPUB in the reader
+    here, a folder as a listing, any other file as itself."""
     name = e["path"].rsplit("/", 1)[-1]
     if e["is_dir"]:
         return book_url(e["path"]) + "/"
     if name.lower().endswith(".zim"):
         return f"{links.reader}/content/{urllib.parse.quote(name[:-4])}"
+    if is_epub(name):
+        return read_url(e["path"])
     return book_url(e["path"])
 
 
@@ -138,7 +154,13 @@ def node_item(e: dict, links: Links) -> str:
     meta = [e["kind"], fmt_size(e["size"]), license_label(e["license"])]
     if e["kit"] and not e["is_dir"]:
         meta.append(f"in {e['kit']}")
-    acts = [link(open_url_, "Read in Kiwix" if name.lower().endswith(".zim") else "Open")]
+    if name.lower().endswith(".zim"):
+        first = "Read in Kiwix"
+    elif not e["is_dir"] and is_epub(name):
+        first = "Read"
+    else:
+        first = "Open"
+    acts = [link(open_url_, first)]
     if not e["is_dir"]:
         acts.append(link(book_url(e["path"], download=True), "Download"))
     if e["ipfs"]:
@@ -259,11 +281,68 @@ def render_folder(rel: str, entries: list[tuple[str, bool, int]]) -> bytes:
         if is_dir:
             items.append(f"<li><span class=t>{link(book_url(path) + '/', name + '/')}</span></li>")
         else:
-            items.append(f"<li><span class=t>{link(book_url(path), name)}</span>"
+            href = read_url(path) if is_epub(name) else book_url(path)
+            acts = (link(read_url(path), "Read") if is_epub(name) else "") + \
+                link(book_url(path, True), "Download")
+            items.append(f"<li><span class=t>{link(href, name)}</span>"
                          f"<div class=meta>{esc(fmt_size(size))}</div>"
-                         f"<div class=acts>{link(book_url(path, True), 'Download')}</div></li>")
+                         f"<div class=acts>{acts}</div></li>")
     body = "<ol>" + "".join(items) + "</ol>" if items else '<p class="empty">This folder is empty.</p>'
     return (f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(rel)} · Pharos Ember</title><style>{CSS}</style></head><body><main>
 <header><h1>{' / '.join(crumbs)}</h1></header>{body}</main></body></html>""").encode("utf-8")
+
+
+READER_CSS = """
+.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.bar a{color:var(--accent)}.bar .here{color:var(--muted);font-size:14px}
+iframe.page{width:100%;height:calc(100vh - 170px);min-height:420px;border:1px solid var(--line);
+border-radius:8px;background:#fff}
+ol.toc li{padding:6px 0}
+"""
+
+
+def _reader_head(title: str) -> str:
+    return (f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)} · Pharos Ember</title><style>{CSS}{READER_CSS}</style></head><body><main>""")
+
+
+def render_reader(rel: str, book, chapter: int | None) -> bytes:
+    """An EPUB's contents page (chapter None), or one chapter in a frame with
+    links to the previous and next ones. The frame is sandboxed with no
+    permissions, so nothing inside the book can run."""
+    name = rel.rsplit("/", 1)[-1]
+    title = book.title or humanize_name(name)
+    by = f' <span class="by">by {esc(book.author)}</span>' if book.author else ""
+    head = (f'<header><h1><a href="/">Pharos Ember</a> / {esc(title)}</h1>{by}</header>')
+    if chapter is None:
+        items = "".join(f"<li>{link(read_url(rel, i), book.label(i))}</li>"
+                        for i in range(len(book.spine)))
+        bar = (f'<div class="bar">{link(read_url(rel, 0), "Start reading")}'
+               f'{link(book_url(rel, True), "Download the EPUB")}</div>')
+        return (_reader_head(title) + head + bar + f'<h2>Contents <span class="n">'
+                f'{len(book.spine)}</span></h2><ol class="toc">{items}</ol></main></body></html>'
+                ).encode("utf-8")
+    prev_ = link(read_url(rel, chapter - 1), "← Previous") if chapter > 0 else ""
+    next_ = link(read_url(rel, chapter + 1), "Next →") if chapter + 1 < len(book.spine) else ""
+    bar = (f'<div class="bar">{link(read_url(rel), "Contents")}{prev_}{next_}'
+           f'<span class="here">{esc(book.label(chapter))} · {chapter + 1} of {len(book.spine)}</span></div>')
+    frame = (f'<iframe class="page" sandbox title="{esc(book.label(chapter))}" '
+             f'src="{esc(epub_member_url(rel, book.spine[chapter]))}"></iframe>')
+    return (_reader_head(f"{book.label(chapter)} · {title}") + head + bar + frame + bar
+            + "</main></body></html>").encode("utf-8")
+
+
+def render_reader_error(rel: str, why: str) -> bytes:
+    name = rel.rsplit("/", 1)[-1]
+    return (_reader_head(name) + f'<header><h1><a href="/">Pharos Ember</a> / {esc(name)}</h1></header>'
+            f'<p class="empty">This EPUB can\'t be opened in the browser ({esc(why)}). '
+            f'You can still {link(book_url(rel, True), "download it")} and open it in an e-book app.</p>'
+            "</main></body></html>").encode("utf-8")
+
+
+def humanize_name(name: str) -> str:
+    stem = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)
+    return re.sub(r"[-_\s]+", " ", stem).strip() or name
