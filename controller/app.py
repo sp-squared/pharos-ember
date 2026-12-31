@@ -94,6 +94,9 @@ class Config:
     max_storage: int = int(env("MAX_STORAGE_GB", 400, float) * GB)
     max_torrent: int = int(env("MAX_TORRENT_GB", 0, float) * GB)   # 0 = no per-torrent limit
     min_free: int = int(env("MIN_FREE_GB", 20, float) * GB)
+    # hard stop: below this much free space nothing is added, unfinished
+    # downloads are stopped and nothing is published or read from peers (0 = off)
+    disk_floor: int = int(env("DISK_FLOOR_GB", 10, float) * GB)
     interval: int = env("CHECK_INTERVAL_SECONDS", 3600, int)
     feeds_file: str = env("FEEDS_FILE", "/config/feeds.txt")
     # STATE_FILE is the older setting; its folder is used when STATE_DIR is unset
@@ -119,6 +122,11 @@ class Config:
     peer_timeout: float = env("PEER_TIMEOUT_SECONDS", 60, float)
     peer_max_bytes: int = int(env("PEER_MAX_MB", 4, float) * 1024 * 1024)
     peer_stale: float = env("PEER_STALE_DAYS", 7, float) * 86400
+    # how much reading peers may do: nodes per cycle, minutes between two reads
+    # of one node, and entries kept for all peers' lists together
+    peer_reads: int = env("PEER_READS_PER_CYCLE", 20, int)
+    peer_interval: float = env("PEER_READ_INTERVAL_MINUTES", 55, float) * 60
+    peer_max_items: int = env("PEER_MAX_TOTAL_ITEMS", 200_000, int)
     # works that this many other nodes already hold go to the back (0 = ignore peers)
     target_copies: int = env("FEDERATION_TARGET_COPIES", 3, int)
     # imports from `mirror` peers: total size cap (-1 = 10% of MAX_STORAGE_GB) and per cycle
@@ -183,19 +191,23 @@ def client_status(t: dict) -> str:
 # ------------------------------------------------------------------ allocator
 class Allocator:
     def __init__(self, cfg: Config, qb: Qbit, http: requests.Session | None = None,
-                 now=time.time, disk_free=None, db: StateDB | None = None):
+                 now=time.time, disk_free=None, db: StateDB | None = None, state_free=None):
         self.cfg, self.qb = cfg, qb
         self.http = http or requests.Session()
         self.http.headers.setdefault("User-Agent", "new-alexandria-allocator/1.1")
         self.now = now
         self.disk_free = disk_free or (lambda: _disk_free(cfg.downloads))
+        # the database's folder is a Docker volume, often on another drive
+        self.state_free = state_free or (lambda: _disk_free(cfg.state_dir))
         self.db = db or StateDB(cfg.db_file, now=now)
         self.configured = False
         self.publisher = Publisher(Kubo(cfg.ipfs_api), self.db, now,
                                    republish_seconds=cfg.republish_hours * 3600)
         self.peer_reader = peers.PeerReader(
             Kubo(cfg.ipfs_api), self.db, now, max_bytes=cfg.peer_max_bytes,
-            timeout=cfg.peer_timeout, own_address=lambda: self.publisher.state().get("name"))
+            timeout=cfg.peer_timeout, own_address=lambda: self.publisher.state().get("name"),
+            max_reads=cfg.peer_reads, interval=cfg.peer_interval,
+            max_total_items=cfg.peer_max_items)
 
     # ---- setup
     def configure_qbit(self) -> None:
@@ -233,12 +245,17 @@ class Allocator:
         everything = self.qb.torrents()
         ours = [t for t in everything if t.get("category") == c.category]
         self.sync(ours, {t["hash"].lower() for t in everything})
-        summary = {"added": [], "pruned": [], "over_quota": [], "restarted": []}
+        summary = {"added": [], "pruned": [], "over_quota": [], "restarted": [],
+                   "disk_low": None, "held_for_disk": []}
 
         summary["over_quota"] = self.handle_over_quota(ours)
         if summary["over_quota"] and c.over_quota == "remove":
             ours = self.qb.torrents(category=c.category)
-        summary["restarted"] = self.restart_held(ours)
+        low = summary["disk_low"] = self.disk_low()
+        if low:
+            summary["held_for_disk"] = self.hold_for_disk(ours, low)
+        else:
+            summary["restarted"] = self.restart_held(ours) + self.restart_disk_held(ours)
         summary["kits_failed"] = self.check_peer_kits(ours)
 
         used = sum(alloc_size(t) for t in ours)
@@ -247,7 +264,7 @@ class Allocator:
         present = {t["hash"].lower() for t in everything}
         import_used, imports = self.db.imported_bytes(), 0
 
-        for cand in self.ranked_candidates(present):
+        for cand in ([] if low else self.ranked_candidates(present)):
             if len(summary["added"]) >= c.max_adds:
                 break
             size = cand["size"]
@@ -284,8 +301,14 @@ class Allocator:
 
         if summary["added"]:
             books = kiwix_library.refresh(c.library_file, c.complete_dir)
-        self.write_manifest()
-        self.read_peers()
+        if low:          # no IPFS adds or pins, no peer lists into the database
+            log.warning("free disk space under DISK_FLOOR_GB (%s): nothing added, %d unfinished "
+                        "download(s) stopped, node manifest not published, peers not read. "
+                        "Free some space; it all starts again by itself.", low,
+                        len(summary["held_for_disk"]))
+        else:
+            self.write_manifest()
+            self.read_peers()
         items = kiwix_library.count_items(c.complete_dir)
         self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
                                     "items": items, **summary})
@@ -336,7 +359,8 @@ class Allocator:
                 return None
             result = self.peer_reader.read_all(listed)
             if listed:
-                log.info("peers: %d read, %d not reachable", len(result["ok"]), len(result["failed"]))
+                log.info("peers: %d read, %d not reachable, %d not due yet", len(result["ok"]),
+                         len(result["failed"]), len(result["waiting"]))
             return result
         except Exception as exc:
             log.warning("could not read peers: %s", exc)
@@ -671,6 +695,63 @@ class Allocator:
                 log.info("restarted %s: it fits under MAX_STORAGE_GB again", t["name"])
         return [t["name"] for t in started]
 
+    # ---- hard free-space floor
+    def free_space(self) -> list[tuple[str, int]]:
+        """(where, free bytes) for the library folder and the database's
+        folder, leaving out any whose size can't be read."""
+        out = []
+        for where, measure in (("library", self.disk_free), ("database", self.state_free)):
+            try:
+                free = measure()
+            except OSError as exc:
+                log.warning("could not read free space for the %s folder: %s", where, exc)
+                continue
+            if free is not None:
+                out.append((where, free))
+        return out
+
+    def disk_low(self) -> str | None:
+        """Why the disk is under DISK_FLOOR_GB, or None when it isn't (or
+        the floor is off)."""
+        floor = self.cfg.disk_floor
+        if floor <= 0:
+            return None
+        low = [f"{where} folder {_fmt_size(free)} free" for where, free in self.free_space()
+               if free < floor]
+        return f"{', '.join(low)}; floor {_fmt_size(floor)}" if low else None
+
+    def hold_for_disk(self, ours: list[dict], why: str) -> list[str]:
+        """Stop unfinished downloads so they stop claiming space. Finished
+        torrents keep seeding; nothing is deleted."""
+        chosen = [t for t in ours if t.get("progress", 0) < 1 and client_status(t) != "stopped"
+                  and not (self.db.get(t["hash"]) or {}).get("hold")]
+        if not chosen:
+            return []
+        self.qb.stop([t["hash"] for t in chosen])
+        for t in chosen:
+            self.db.set_status(t["hash"], "stopped", f"free disk under DISK_FLOOR_GB ({why})",
+                               hold="disk floor")
+            log.warning("stopped %s: free disk space is under DISK_FLOOR_GB (files kept)",
+                        t["name"])
+        return [t["name"] for t in chosen]
+
+    def restart_disk_held(self, ours: list[dict]) -> list[str]:
+        """Start the downloads stopped for the floor once every folder that
+        can be measured has the floor plus MIN_FREE_GB free again (at least
+        5 GB over the floor, so it doesn't flip back next cycle)."""
+        held = [t for t in ours if (self.db.get(t["hash"]) or {}).get("hold") == "disk floor"]
+        if not held:
+            return []
+        need = self.cfg.disk_floor + max(self.cfg.min_free, 5 * GB)
+        if any(free < need for _, free in self.free_space()):
+            return []
+        self.qb.start([t["hash"] for t in held])
+        for t in held:
+            self.db.set_status(t["hash"], client_status({**t, "state": ""}), "disk space again",
+                               hold=None)
+            log.info("restarted %s: free disk space is back over DISK_FLOOR_GB", t["name"])
+        return [t["name"] for t in held]
+
     def remove(self, torrents: list[dict], reason: str, detail: str = "") -> None:
         self.qb.delete([t["hash"] for t in torrents], delete_files=True)
         for t in torrents:
@@ -791,6 +872,9 @@ def cli(cfg: Config, args: list[str]) -> int:
             print(f"last cycle: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last['at']))}, "
                   f"{_fmt_size(last['used'])} of {_fmt_size(cfg.max_storage)} allocated, "
                   f"{on_node(last.get('items'), last['books'])}")
+            if last.get("disk_low"):
+                print(f"  free disk under DISK_FLOOR_GB ({last['disk_low']}): nothing added, "
+                      "unfinished downloads stopped until there is room")
         # counted again now, so a finished download shows without waiting a cycle
         now = on_node(kiwix_library.count_items(cfg.complete_dir),
                       kiwix_library.count_zims(cfg.complete_dir))
@@ -849,7 +933,9 @@ def cli(cfg: Config, args: list[str]) -> int:
                 print(f"{'':16} {p['items'] or 0} item(s), {_fmt_size(p['bytes'])}, {kits} seed kit(s); "
                       f"{db.peer_overlap(p['address'])} of them also on this node")
             if p["error"]:
-                print(f"{'':16} last try failed: {p['error']}")
+                fails = p.get("fails") or 0
+                print(f"{'':16} last try failed: {p['error']}"
+                      + (f" ({fails} times in a row, so it's tried less often)" if fails > 1 else ""))
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")

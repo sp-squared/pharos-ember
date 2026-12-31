@@ -236,12 +236,31 @@ or `mirror`:
 friend-pc     k51qzi5uqu5d...    coverage
 ```
 
-Each cycle the controller resolves every address through Kubo, reads the
-manifest it points to and checks it: the right schema, the node it names, a
-time that isn't in the future, valid infohashes and CIDs, and at most
-`PEER_MAX_MB` (4 MB) and 50,000 items. What passes is kept in its database.
-A node that can't be reached keeps its last good list; an older list than the
-one already read is refused. Nodes you take out of `peers.txt` are forgotten
+Each cycle the controller resolves the addresses through Kubo, reads the
+manifest each one points to and checks it strictly: the right schema and
+only the fields this version writes, the node it names must be the address
+you listed, a time that isn't in the future, valid infohashes and CIDs, no
+repeats, and at most `PEER_MAX_MB` (4 MB, refused while it downloads) and
+50,000 items. Up to 10 malformed entries (or 1%) are skipped; more, and the
+whole list is refused. What passes is kept in its database. A node that
+can't be reached keeps its last good list; an older list than the one already
+read is refused.
+
+**Who wrote a list.** The address in `peers.txt` is the node's public key.
+Kubo only accepts an IPNS record signed by that key, and the record points to
+the list's CID, which is the hash of its bytes, so nobody else can publish
+under the address or change the list. The controller resolves the address
+one step only: the record must point straight at a list, not on to another
+IPNS name. That is why there is no separate signature inside the manifest:
+it would be the same key proving the same thing.
+
+**Limits.** At most `PEER_READS_PER_CYCLE` (20) nodes are read per cycle,
+the ones read longest ago first, and none more often than
+`PEER_READ_INTERVAL_MINUTES` (55). A node that keeps failing is tried less
+often (after the second failure in a row the wait doubles, up to a day) and
+back to normal once it answers. All lists together hold at most
+`PEER_MAX_TOTAL_ITEMS` (200,000) entries; a list that would go over is
+refused and that node's last good list kept. Nodes you take out of `peers.txt` are forgotten
 on the next cycle. Reading works whether or not this node publishes its own
 list, but needs the `ipfs` service running.
 
@@ -517,6 +536,25 @@ in Docker volumes (`qbit-config`, `controller-data`, `torznab-data`), not in
 Desktop's Windows folder mounts. Only torrents and books go to `DATA_DIR`. `docker compose down` keeps them; `docker compose down -v`
 deletes them.
 
+## Low disk space
+
+`MIN_FREE_GB` is what the controller plans around when it picks what to add.
+`DISK_FLOOR_GB` (10) is the hard stop for when something else fills the
+drive. The controller checks free space in the library folder and in its
+database's folder (a Docker volume, often on another drive) each cycle; if
+either is under the floor, it:
+
+- adds nothing, from feeds or from peers;
+- stops the downloads that aren't finished (files kept; finished torrents
+  keep seeding);
+- doesn't add or publish its manifest in IPFS, and doesn't read peers.
+
+The downloads start again by themselves once both folders have the floor plus
+`MIN_FREE_GB` (at least 5 GB) free. `python app.py status` says when the last
+cycle hit the floor. With Docker Desktop, the database's folder is inside
+Docker's own virtual disk, so the check sees that disk's free space, not the
+Windows drive's. A folder that reports no size at all can't be checked.
+
 ## Settings (.env)
 
 | Name | Default | Meaning |
@@ -526,6 +564,7 @@ deletes them.
 | `MAX_STORAGE_GB` | 500 | total size of the controller's torrents (full size, not what's downloaded so far) |
 | `MAX_TORRENT_GB` | 0 | skip single torrents bigger than this; 0 = no limit |
 | `MIN_FREE_GB` | 20 | always leave this much free on the drive |
+| `DISK_FLOOR_GB` | 10 | hard stop (see Low disk space); 0 = off |
 | `CHECK_INTERVAL_SECONDS` | 3600 | how often the controller runs |
 | `PRUNE_WELL_SEEDED` | false | remove finished torrents with at least `PRUNE_SEEDERS` seeders to make room for rarer ones |
 | `PRUNE_SEEDERS` | 10 | what counts as well seeded |

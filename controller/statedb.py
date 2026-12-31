@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS peers (
     kits         TEXT,                -- JSON list
     last_ok_at   REAL,
     last_try_at  REAL,
-    error        TEXT
+    error        TEXT,
+    fails        INTEGER DEFAULT 0    -- failed reads in a row (for the back-off)
 );
 CREATE TABLE IF NOT EXISTS peer_items (
     address  TEXT NOT NULL,
@@ -108,6 +109,15 @@ class StateDB:
         self.db.execute("PRAGMA journal_mode=DELETE")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """Columns added after a database was first made (CREATE TABLE IF NOT
+        EXISTS leaves an existing table as it was)."""
+        for table, col, decl in (("peers", "fails", "INTEGER DEFAULT 0"),):
+            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self.db.close()
@@ -224,6 +234,11 @@ class StateDB:
                 "VALUES(?,?,?,?,?,?,?,?)",
                 [(address, i["ih"] or i["ih2"], i["ih"], i["ih2"], i["size"], i["kind"],
                   int(i["keep"]), i["cid"]) for i in items])
+
+    def peer_item_count(self, exclude: str | None = None) -> int:
+        """Entries held for all peers' lists, leaving out one peer's."""
+        return self.db.execute("SELECT COUNT(*) FROM peer_items WHERE address IS NOT ?",
+                               (exclude,)).fetchone()[0]
 
     def forget_peers_except(self, addresses: set[str]) -> None:
         """Drop peers (and what they listed) that are no longer in peers.txt."""
