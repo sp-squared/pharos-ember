@@ -240,8 +240,8 @@ def render(*, snap: dict | None, snap_age, vpn: dict, live_disk, history: list[d
 <nav><a href="/">Search</a><a href="/status.json">JSON</a></nav></header>
 {cycle}{_floor_line(snap)}<div class="grid">{_vpn_card(vpn)}{_storage_card(snap, live_disk)}{_peers_card(snap)}
 {_rarest_card(snap)}{_alerts_card(history, channels, events)}</div>
-<footer>This page reloads every minute. It shows only what is on this machine; nothing
-here is sent anywhere.</footer></main></body></html>"""
+<footer>This page reloads every minute. It is served only by this node, on the same
+address as the search page.</footer></main></body></html>"""
     return page.encode("utf-8")
 
 
