@@ -994,8 +994,11 @@ def verify_kit(folder: str, manifest_sha256: str | None) -> str | None:
     for ln in lines:
         want, _, name = ln.partition("  ")
         name = name.strip().lstrip("*")
-        if (len(want) != 64 or not name or "/" in name or "\\" in name
-                or name in (".", "..")):
+        # Paths inside the kit, with / (kits packed with `seedkit.py pack`
+        # keep their subfolders); never absolute, never out of the folder.
+        parts = name.split("/")
+        if (len(want) != 64 or not name or "\\" in name or name.startswith("/")
+                or any(p in ("", ".", "..") for p in parts)):
             return f"bad manifest line {ln[:60]!r}"
         h = hashlib.sha256()
         try:

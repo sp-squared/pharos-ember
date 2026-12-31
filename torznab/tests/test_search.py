@@ -236,6 +236,13 @@ def test_reader_and_gateway_follow_the_host(site, monkeypatch):
     assert "https://reader.example/content/" in page(base, q="wikibooks")
 
 
+def test_reader_on_another_port_of_the_host(site):
+    base, node = site
+    node.settings.reader_port = 9191                 # homelab templates publish it there
+    status, _, body = get(base + "/search?q=wikibooks", headers={"Host": "nas.local:9190"})
+    assert "http://nas.local:9191/content/" in body.decode()
+
+
 # ------------------------------------------------------------ serving files
 def test_serves_a_book(site):
     base, _ = site

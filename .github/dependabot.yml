@@ -11,6 +11,9 @@ updates:
       - "/gluetun/tailscale"
       - "/exit-node"
       - "/qbittorrent"
+      - "/homelab"
+      - "/homelab/casaos/Apps/PharosEmber"
+      - "/homelab/umbrel/pharos-ember"
     schedule:
       interval: "weekly"
       day: "friday"
