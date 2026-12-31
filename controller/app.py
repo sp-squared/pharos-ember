@@ -40,6 +40,9 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py manifest        the node manifest: what this node seeds, for other nodes
     python app.py node            this node's IPNS address and its last publish
     python app.py peers           the other nodes in peers.txt and what they hold
+    python app.py check           check the whole node in one pass: VPN, qBittorrent
+                                  login, Kubo and the Kiwix reader (also --check;
+                                  add --home-ip <your IP> to rule out a leak; see doctor.py)
 
 Each cycle it also writes node-manifest.json in the state folder: the finished
 torrents and seed kits this node shares, for other Pharos Ember nodes (see
@@ -61,7 +64,9 @@ from dataclasses import dataclass
 
 import requests
 
+import archival
 import bandwidth
+import doctor
 import kiwix_library
 import manifest
 import sources
@@ -114,6 +119,7 @@ class Config:
     retry_failed: float = env("RETRY_FAILED_HOURS", 24, float) * 3600
     ia_rows: int = env("IA_SEARCH_ROWS", 50, int)
     configure_qbit: bool = env("CONFIGURE_QBIT", True, bool)
+    max_active_downloads: int = env("QBIT_MAX_ACTIVE_DOWNLOADS", 5, int)
     # node sharing: publish node-manifest.json over IPFS (publish.py); off by default
     federation_publish: bool = env("FEDERATION_PUBLISH", False, bool)
     ipfs_api: str = env("IPFS_API_URL", "http://localhost:5001")
@@ -211,29 +217,30 @@ class Allocator:
 
     # ---- setup
     def configure_qbit(self) -> None:
+        """Everything qBittorrent needs for archival seeding, applied at every
+        start, so `docker compose up -d` is the whole setup (archival.py). The
+        WebUI login itself is set before qBittorrent starts
+        (qbittorrent/webui_login.py)."""
         c = self.cfg
         make_dirs(c.complete_dir, c.incomplete_dir)
         self.qb.ensure_category(c.category, c.complete_dir)
         if c.configure_qbit:
-            self.qb.set_preferences({
-                "temp_path_enabled": True,       # partial files live apart from finished ones
-                "temp_path": c.incomplete_dir,
-                "preallocate_all": True,         # disk space is claimed up front
-                "queueing_enabled": True,
-                "max_active_downloads": 5,
-                "max_active_uploads": -1,        # -1 = no limit, so everything finished keeps seeding
-                "max_active_torrents": -1,
-                # never stop seeding on ratio or time, dead swarm or not
-                "max_ratio_enabled": False,
-                "max_ratio": -1,
-                "max_seeding_time_enabled": False,
-                "max_seeding_time": -1,
-                "max_inactive_seeding_time_enabled": False,
-                "max_inactive_seeding_time": -1,
-                **c.limits,                      # bandwidth limits from .env
-            })
+            self.qb.set_preferences(archival.preferences(
+                c.complete_dir, c.incomplete_dir, c.max_active_downloads, c.limits))
             log.info("qBittorrent speed limits: %s", bandwidth.describe(c.limits))
+            self.pin_no_limits()
         self.configured = True
+
+    def pin_no_limits(self) -> None:
+        """'No limit' on every torrent in the category, so turning global share
+        limits back on later can't stop them either."""
+        try:
+            todo = archival.needs_no_limit(self.qb.torrents(category=self.cfg.category))
+            if todo:
+                self.qb.set_share_limits(todo, archival.NO_LIMIT)
+                log.info("share limits: set 'no limit' on %d torrent(s)", len(todo))
+        except (QbitError, requests.RequestException) as exc:
+            log.warning("could not set share limits: %s", exc)
 
     # ---- one pass
     def run_once(self) -> dict:
@@ -956,6 +963,8 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:        # a setting in .env that can't be read
         log.error("%s", exc)
         return 1
+    if argv and argv[0] in ("check", "doctor", "--check"):
+        return doctor.main(cfg, argv[1:])
     if argv and argv[0] not in ("once", "run"):
         return cli(cfg, argv)
     if not cfg.qbit_pass:

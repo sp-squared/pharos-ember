@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Configure qBittorrent for long-term archival seeding (New Alexandria node).
 
+In the node's own Docker stack this happens by itself: webui_login.py sets the
+login before qBittorrent starts and the controller applies these settings
+when it starts. Use this script for a qBittorrent outside the stack, or to
+see the settings with --check.
+
 Safe to run as often as you like: it reads the current settings first and only
 changes what differs, so a second run reports "nothing to change".
 
@@ -41,13 +46,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# The speed-limit settings are shared with the controller, which applies them
-# at every start; they live in controller/bandwidth.py (standard library only).
+# The archival and speed-limit settings are shared with the controller, which
+# applies them at every start; they live in controller/archival.py and
+# controller/bandwidth.py (standard library only).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "controller"))
+import archival  # noqa: E402
 import bandwidth  # noqa: E402
 
 TEMP_PASS_RE = re.compile(r"temporary password is provided for this session:\s*(\S+)")
-NO_LIMIT = -1          # per-torrent and global value for "no limit"
+NO_LIMIT = archival.NO_LIMIT   # per-torrent and global value for "no limit"
 
 
 # --------------------------------------------------------------------- config
@@ -103,42 +110,13 @@ def build_config(args) -> dict:
 
 def wanted_preferences(cfg: dict) -> dict:
     """The settings this node needs. Keys a qBittorrent version doesn't know are skipped."""
-    prefs = {
-        # never stop or remove a torrent for having seeded enough, dead swarm or not
-        "max_ratio_enabled": False,
-        "max_ratio": NO_LIMIT,
-        "max_seeding_time_enabled": False,
-        "max_seeding_time": NO_LIMIT,
-        "max_inactive_seeding_time_enabled": False,
-        "max_inactive_seeding_time": NO_LIMIT,
-        # partial files live apart from finished ones; space is claimed up front
-        "save_path": cfg["complete_dir"],
-        "temp_path_enabled": True,
-        "temp_path": cfg["incomplete_dir"],
-        "preallocate_all": True,
-        # a few downloads at a time, but every finished torrent keeps seeding
-        "queueing_enabled": True,
-        "max_active_downloads": cfg["max_downloads"],
-        "max_active_uploads": NO_LIMIT,
-        "max_active_torrents": NO_LIMIT,
-        "dont_count_slow_torrents": True,
-        # find peers of quiet swarms without trackers
-        "dht": True,
-        "pex": True,
-        "lsd": True,
-        # fixed port that docker publishes; no UPnP inside a container
-        "listen_port": cfg["port"],
-        "random_port": False,
-        "upnp": False,
-        # new torrents start right away (key name changed in qBittorrent 5.0)
-        "start_paused_enabled": False,
-        "add_stopped_enabled": False,
-        # the WebUI always asks for the password, also from this machine
-        "bypass_local_auth": False,
-    }
-    # download/upload speed limits from .env (bytes/s, 0 = no limit), with the
-    # optional schedule for the slower "alternative" limits
-    prefs.update(cfg["limits"])
+    # the archival settings and the speed limits from .env, the same ones the
+    # controller applies at every start (controller/archival.py)
+    prefs = archival.preferences(cfg["complete_dir"], cfg["incomplete_dir"],
+                                 cfg["max_downloads"], cfg["limits"])
+    # fixed port that docker publishes. Behind Gluetun, port-sync sets the
+    # forwarded port and the interface instead, so the controller leaves these out.
+    prefs.update({"listen_port": cfg["port"], "random_port": False})
     if cfg["interface"]:
         # second kill switch behind a VPN: only ever use this interface
         prefs["current_network_interface"] = cfg["interface"]
@@ -306,9 +284,7 @@ def ensure_category(qb: Client, cfg: dict, check: bool, say) -> int:
 
 def pin_no_limits(qb: Client, cfg: dict, check: bool, say) -> int:
     torrents = json.loads(qb.call("GET", "torrents/info", params={"category": cfg["category"]}))
-    keys = ("ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit")
-    todo = [t["hash"] for t in torrents
-            if any(k in t and t[k] != NO_LIMIT for k in keys)]
+    todo = archival.needs_no_limit(torrents)
     if todo:
         say(f"share limits: setting 'no limit' on {len(todo)} torrent(s) in {cfg['category']}")
         if not check:
