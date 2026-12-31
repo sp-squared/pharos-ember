@@ -600,11 +600,35 @@ See `CONTRIBUTING.md` for how to run the tests and send changes, and
 your `.env`, a WireGuard key or a Tailscale key into an issue or pull
 request; if you do by accident, revoke the key with your provider.
 
-## License
+## Licensing
 
 Copyright (C) 2026 Pharos Ember contributors.
 
-Pharos Ember is free software, licensed under the GNU Affero General Public
-License, version 3 or (at your option) any later version. See `LICENSE`.
-If you run a modified version for other people over a network, you must offer
-them its source code.
+The GNU Affero General Public License, version 3 or (at your option) any
+later version (`LICENSE`), covers Pharos Ember itself: the code and
+configuration in this repository. That means the controller (`controller/`),
+the search page and indexer (`torznab/`), `seed-kits/seedkit.py`, the scripts
+in `gluetun/`, `ipfs/`, `kiwix/` and `qbittorrent/`, the Compose files
+(`exit-node/` included), `.env.example`, the tests and these docs. If you run
+a modified version for other people over a network, you must offer them its
+source code.
+
+The AGPL does not reach:
+
+- **Your node's own settings.** The `feeds.txt`, `peers.txt` and `.env` you
+  fill in for your node are yours. The copies in this repository are only
+  examples.
+- **The works the node seeds, pins or serves.** Kiwix ZIMs, EPUBs, PDFs,
+  Internet Archive items, datasets, seed-kit works and the catalog entries
+  the indexer reads keep the licenses their authors and publishers gave
+  them. For example, Wikipedia ZIMs are CC BY-SA, Project Gutenberg texts
+  are public domain in the US and carry the Project Gutenberg License, and
+  the OpenStax books in `alexandria-seed-v1` are CC BY-NC-SA 4.0 (see
+  `seed-kits/README.md`). Check a work's license before you add it to your
+  feeds or share it.
+- **The software it runs.** The Docker images (Gluetun, qBittorrent,
+  kiwix-serve, Kubo, Tailscale, curl, Python) and the Python packages in
+  each `requirements.txt` keep their own licenses.
+
+This is a plain summary, not legal advice: `LICENSE` and each work's own
+license are what count.
