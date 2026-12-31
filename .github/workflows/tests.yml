@@ -34,6 +34,7 @@ jobs:
         # to the FROM line of controller/Dockerfile and torznab/Dockerfile.
         # qbittorrent's setup script and seedkit.py run on the node's own
         # Python; seed-kits also needs libtorrent, which has no wheel past 3.13.
+        # homelab checks the CasaOS, Umbrel and Unraid templates (homelab/).
         include:
           - suite: controller
             python: "3.15"
@@ -42,6 +43,8 @@ jobs:
           - suite: qbittorrent
             python: "3.12"
           - suite: seed-kits
+            python: "3.12"
+          - suite: homelab
             python: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +100,7 @@ jobs:
             qbittorrent) python -m unittest discover -s qbittorrent/tests -v ;;
             seed-kits)   SEEDKIT_LIBTORRENT=1 SEEDKIT_KUBO=http://127.0.0.1:5001 \
                            python -m pytest seed-kits/tests -q -rs ;;
+            homelab)     python -m pytest homelab/tests -q -rs && python homelab/check_templates.py ;;
           esac
 
   config:
@@ -128,6 +132,14 @@ jobs:
           check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml
           check -f docker-compose.yml -f gluetun/docker-compose.gluetun.yml \
                 -f gluetun/tailscale/docker-compose.tailscale.yml
+
+      - name: Check that web pages and APIs stay on 127.0.0.1 by default
+        # Renders each combination again and fails on any web port published
+        # beyond loopback (or a Tailscale 100.x address); the self-test proves
+        # a 0.0.0.0 would be caught.
+        run: |
+          python3 .github/scripts/check_binds.py --self-test \
+            --env-file .env.example --env-file "$RUNNER_TEMP/ci.env"
 
       - name: Check the exit node's Compose file
         # Its own project and .env. The node's WIREGUARD_* and TS_AUTHKEY in

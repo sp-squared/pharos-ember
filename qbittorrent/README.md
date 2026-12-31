@@ -4,11 +4,20 @@ This folder sets up the node's torrent engine so that archival torrents seed
 for as long as the node runs, in their own category, apart from anything else
 the same qBittorrent does (for example *arr apps).
 
+In the node's own stack nothing here needs running by hand:
+`docker compose up -d` does it all. Before qBittorrent starts, its container
+runs `webui_login.py`, which writes `QBIT_USER`/`QBIT_PASS` from `.env` into
+qBittorrent's settings, and when the controller starts it applies the
+settings below through the Web API (`controller/archival.py`). Both change
+nothing that is already right. `setup_qbittorrent.py` is for a qBittorrent
+outside this stack, or to see the settings with `--check`.
+
 | File | What it is |
 |---|---|
+| `webui_login.py` | Runs inside the qbittorrent container on every start (its `entrypoint` in docker-compose.yml): sets the WebUI login from `.env` as qBittorrent's own PBKDF2 hash, so it never starts with a temporary password. Never prints the password, never blocks the start. |
 | `setup_qbittorrent.py` | Applies the settings below through qBittorrent's Web API. Safe to run again at any time. Python 3.8+, standard library only. |
 | `compose.qbittorrent.yml` | The `qbittorrent` service, routed through Gluetun with `network_mode: "service:gluetun"`. |
-| `tests/` | Tests against a fake of qBittorrent 5.2's API: `python3 -m unittest discover -s qbittorrent/tests -v` |
+| `tests/` | Tests for both, the setup script against a fake of qBittorrent 5.2's API: `python3 -m unittest discover -s qbittorrent/tests -v` |
 
 ## What the script sets
 
@@ -28,7 +37,7 @@ the same qBittorrent does (for example *arr apps).
 
 It changes nothing else, and never touches torrents outside the category.
 
-## Use
+## Use (a qBittorrent outside the node's stack)
 
 1. The node's docker-compose.yml already has the `qbittorrent` service. To build your own, copy the one from `compose.qbittorrent.yml` in the node's
    compose file (its ports go on the gluetun service, see the comments).

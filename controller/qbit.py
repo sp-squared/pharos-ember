@@ -40,6 +40,16 @@ class Qbit:
     def version(self) -> str:
         return self._call("GET", "app/version").text
 
+    def webapi_version(self) -> str:
+        return self._call("GET", "app/webapiVersion").text
+
+    def categories(self) -> dict:
+        return self._call("GET", "torrents/categories").json()
+
+    def server_state(self) -> dict:
+        """Transfer info, including the external address trackers reported (5.x)."""
+        return self._call("GET", "sync/maindata").json().get("server_state", {})
+
     def preferences(self) -> dict:
         return self._call("GET", "app/preferences").json()
 
@@ -53,6 +63,11 @@ class Qbit:
                 self._call("POST", "torrents/editCategory", data={"category": name, "savePath": save_path})
         else:
             self._call("POST", "torrents/createCategory", data={"category": name, "savePath": save_path})
+
+    def set_share_limits(self, hashes: list[str], limit: int = -1) -> None:
+        self._call("POST", "torrents/setShareLimits", data={
+            "hashes": "|".join(hashes), "ratioLimit": limit,
+            "seedingTimeLimit": limit, "inactiveSeedingTimeLimit": limit})
 
     def torrents(self, category: str | None = None) -> list[dict]:
         params = {"category": category} if category is not None else {}
@@ -108,6 +123,14 @@ class Qbit:
 
     def start(self, hashes: list[str]) -> None:
         self._state_call("start", "resume", hashes)
+
+    def add_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/addTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
+
+    def remove_tags(self, hashes: list[str], tags: list[str]) -> None:
+        self._call("POST", "torrents/removeTags",
+                   data={"hashes": "|".join(hashes), "tags": ",".join(tags)})
 
     def delete(self, hashes: list[str], delete_files: bool = True) -> None:
         self._call("POST", "torrents/delete",

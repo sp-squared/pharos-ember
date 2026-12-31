@@ -9,6 +9,21 @@
 #   ia:<identifier>                  one Internet Archive item
 #   ia-search:<query>                Internet Archive advanced-search query
 
+# Starter books: small, so a new node finishes its first downloads within
+# minutes and they open in the Kiwix reader (http://localhost:8081). Each line
+# asks the Kiwix catalog for the newest version of one book (the controller
+# fetches the .torrent beside it on download.kiwix.org). `keep` adds them
+# before everything else. Sizes on Dec 31, 2026:
+#   Project Gutenberg, Language and literature    41 MB   public domain
+#   Project Gutenberg, Law                        218 MB   public domain
+#   Wikipedia, top 100 articles with pictures     365 MB   CC BY-SA 4.0
+# A pinned book stays when a newer version comes out, so these add up slowly
+# (up to about 2 GB a year). Once your node has its first books you can take
+# `keep` off these lines, or delete them.
+keep https://library.kiwix.org/catalog/v2/entries?name=gutenberg_en_lcc-p
+keep https://library.kiwix.org/catalog/v2/entries?name=gutenberg_en_lcc-k
+keep https://library.kiwix.org/catalog/v2/entries?name=wikipedia_en_100
+
 # Kiwix: English ZIMs from the official catalog (Wikimedia projects, Gutenberg, etc.)
 https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
 

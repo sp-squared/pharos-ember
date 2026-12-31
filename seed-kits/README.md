@@ -8,7 +8,7 @@ public-domain and OpenStax works, listed in `alexandria-seed-v1.json`.
 ```
 seed-kits/
 ├── alexandria-seed-v1.json   the 25 works: file name, edition, source, license
-├── seedkit.py                fetch, manifest, verify, torrent, seed (Python 3.9+, standard library only)
+├── seedkit.py                fetch, manifest, verify, torrent, seed, ipfs, pack (Python 3.9+, standard library only)
 └── tests/                    pytest, with a local fake mirror (no internet needed)
 ```
 
@@ -48,6 +48,66 @@ python seed-kits\seedkit.py all --env-file .env
 Each step also runs on its own: `fetch`, `manifest`, `verify`, `torrent`, `seed`, `ipfs`.
 If one link fails, `fetch` names the work and changes nothing else; run it
 again later, or give a link with `--url 14=https://...`.
+
+## Pack your own kit
+
+`pack` turns a folder of your own openly licensed files (public-domain scans,
+CC0 datasets, your own CC BY writing) into a seed kit the node shares like
+`alexandria-seed-v1`:
+
+```powershell
+python seed-kits\seedkit.py pack .\my-archive --env-file .env --license public-domain `
+    --title "County letters, 1790-1850" --description "Scanned letters from the county archive."
+```
+
+It does six things:
+
+1. **checks the folder:** every file under it is shared, in subfolders too,
+   except hidden files and folders (`.DS_Store`, `.git`) and anything named
+   `MANIFEST*` or `about/` at the top. It stops, changing nothing, at a link,
+   an empty file or a name Windows can't hold (`\ < > : " | ? *`), and names
+   each one.
+2. **copies it into the library:** `DATA_DIR/library/complete/<name>`, where
+   qBittorrent and Kubo can see it (it checks there's room, and the copy is
+   checked against the original). The original folder stays as it was. The
+   name is the folder's name in lower case, or `--name`. Already in the
+   library? Point `pack` at that folder and it works in place.
+3. **hashes it:** `MANIFEST.sha256` lists every file with its path
+   (`sha256sum -c MANIFEST.sha256` checks it), and `about/` holds
+   `catalog.json` (size, SHA-256 and IPFS CID of each file), `CATALOG.md` and
+   `LICENSES.md`.
+4. **makes the torrent:** a hybrid v1+v2 `<name>.torrent` beside the kit, with
+   web seeds (below). Same files, same infohash: running `pack` again gives
+   the same torrent, and takes the name, title and license from `about/`.
+5. **seeds it** in qBittorrent, pinned (`alexandria-keep`), like `seed`.
+6. **pins it in IPFS** like `ipfs`, plus a one-entry folder for the web seeds.
+
+The controller reads the kit's `<name>.ipfs.json` and lists the kit in
+`node-manifest.json` at its next cycle, so other nodes see it. To do that
+now: `docker exec alexandria-controller python app.py once`.
+
+### Web seeds
+
+A web seed (BEP 19) lets a torrent client download the files over plain
+HTTPS when no peer has them. By default `pack` adds two public IPFS gateways,
+`https://ipfs.io/ipfs/<cid>/` and `https://dweb.link/ipfs/<cid>/`, where
+`<cid>` is a folder holding just `<name>/`, because clients ask for
+`<web seed><name>/<path>`. They serve the files while any IPFS node (yours,
+once it's pinned) provides them. `--gateway URL` picks other gateways,
+`--no-gateway-seeds` leaves them out, and `--web-seed URL` adds any HTTPS
+folder that holds `<name>/` with the same files (an Internet Archive item, your
+own server). Web seeds sit outside the torrent's info dict, so they never
+change its infohash.
+
+### Licenses
+
+`--license` is required the first time: `public-domain`, `cc0-1.0`,
+`cc-by-4.0`, `cc-by-sa-4.0`, `cc-by-nc-4.0` or `cc-by-nc-sa-4.0`, for every
+file in the folder. `pack` can't check it: you're the one saying the files
+may be shared. A folder of works under different licenses makes one kit per
+license. `--dry-run` lists what would be packed and writes nothing;
+`--no-seed` and `--no-ipfs` skip those steps. Without `--env-file`, `pack`
+builds the manifest, `about/` and the torrent in place and stops there.
 
 ## The manifest
 

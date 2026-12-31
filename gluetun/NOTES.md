@@ -31,7 +31,7 @@ so the WireGuard tunnel is their only way out.
 
 ## Kill switch: how it works
 
-There are three layers:
+There are four layers:
 
 1. **Gluetun's firewall.** Outgoing traffic is dropped unless it goes through
    `tun0` (or is the WireGuard handshake itself). If the tunnel drops,
@@ -40,8 +40,38 @@ There are three layers:
    container stops, qBittorrent is left with only `lo`.
 3. **Interface binding.** port-sync sets qBittorrent's network interface to
    `tun0`, so it won't use any other interface even if one appeared.
+4. **The controller's VPN guard** (`controller/vpnguard.py`). Every 15 s it
+   checks that `tun0` is up and that Gluetun's own health check
+   (127.0.0.1:9999 in the shared namespace) says healthy. If either fails for
+   30 s (`VPN_GUARD_GRACE_SECONDS`), it stops every running torrent, yours
+   too, tags them `alexandria-vpn-hold`, and skips its own cycles. When the
+   tunnel is back it starts exactly those torrents again. With the tunnel up
+   it also re-checks layer 3 and, with `VPN_PORT_FORWARDING=on`, that
+   qBittorrent listens on the forwarded port: it fixes a mismatch itself,
+   and stops the torrents if qBittorrent refuses or Gluetun has written no
+   port for 5 minutes (`PORT_FORWARD_GUARD=warn` keeps them seeding and only
+   logs it). Layers 1 and 2 already stop any leak; this one makes the state
+   visible and keeps qBittorrent from retrying peers on a dead tunnel.
+   `VPN_GUARD=false` turns it off (`docker-compose.novpn.yml` does).
 
-`verify-vpn.sh` checks the first two. It compares qBittorrent's public IP
+See what the guard sees, any time:
+
+```
+docker exec alexandria-controller python app.py vpn
+docker exec alexandria-controller python app.py events 20   # vpn-hold / vpn-release / vpn-fix
+```
+
+To watch it act, cut the tunnel for a minute (Gluetun may bring it back by
+itself, so follow the controller's log while you wait):
+
+```
+docker exec alexandria-vpn ip link set tun0 down
+docker logs -f alexandria-controller        # "VPN guard: stopped N torrent(s)" after ~30 s
+docker exec alexandria-vpn ip link set tun0 up
+                                            # "VPN guard: VPN is fine, started N held torrent(s) again"
+```
+
+`verify-vpn.sh` checks the first two, and asks the guard for its view. It compares qBittorrent's public IP
 with your own, takes `tun0` down inside Gluetun and checks that qBittorrent
 can't reach the internet, then stops Gluetun and checks again.
 

@@ -1,0 +1,49 @@
+manifestVersion: 1.1
+id: pharos-ember
+category: networking
+name: Pharos Ember
+version: "0.1.0"
+tagline: Seed public-domain and openly licensed books from your spare storage
+icon: https://raw.githubusercontent.com/sp-squared/pharos-ember/main/homelab/icon.png
+description: >-
+  Pharos Ember turns spare storage into a node of an open library. It seeds
+  public-domain and openly licensed collections (Kiwix, Project Gutenberg,
+  Internet Archive public-domain items, OpenStax) over BitTorrent and IPFS,
+  within a storage quota, rarest works first. Open the books from its search
+  page and Kiwix reader.
+
+
+  All BitTorrent and IPFS traffic goes through your own WireGuard VPN, and
+  nothing is shared without one.
+
+
+  Before you open it:
+
+
+  - Put your VPN provider's WireGuard config file, named wg0.conf, in the
+  Files app under Downloads > pharos-ember > vpn. Then restart the app.
+  Until that file is there, the app waits and shares nothing.
+
+  - Books are kept in Downloads > pharos-ember > complete.
+
+  - qBittorrent's WebUI is on port 9192 (user admin, the password shown on
+  this page), the Kiwix reader on 9191, the IPFS gateway on 9193.
+
+  - The VPN config holds your VPN key. Apps that can read Downloads can read it.
+releaseNotes: >-
+  First release.
+developer: sp-squared
+website: https://github.com/sp-squared/pharos-ember
+dependencies: []
+repo: https://github.com/sp-squared/pharos-ember
+support: https://github.com/sp-squared/pharos-ember/issues
+port: 9190
+gallery: []
+path: ""
+defaultUsername: "admin"
+deterministicPassword: true
+torOnly: false
+permissions:
+  - STORAGE_DOWNLOADS
+submitter: sp-squared
+submission: https://github.com/sp-squared/pharos-ember

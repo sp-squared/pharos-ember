@@ -1,3 +1,4 @@
 # Test-only packages for the GitHub Actions workflow (tests.yml).
 # The services' own packages come from controller/ and torznab/requirements.txt.
 pytest==9.2.0
+PyYAML==6.0.5        # homelab/check_templates.py

@@ -105,6 +105,7 @@ Readarr searches by author and title (`t=book`), and book results come back as
 | `LIBRARY_DIR` | `/library/complete` | The finished books, mounted read-only, for the search page |
 | `LIBRARY_SCAN_SECONDS` | 300 | How often the search page re-reads that folder |
 | `READER_URL`, `IPFS_GATEWAY_URL` | this host on 8081, 8082 | Where the page's Kiwix and IPFS links point |
+| `READER_PORT`, `IPFS_GATEWAY_PORT` | 8081, 8082 | Or just their ports on this host (the homelab templates use 9191, 9193) |
 
 A source that fails (a site down, a changed format) keeps its items from the
 last good import; `/health` shows the error. Deleting a line from

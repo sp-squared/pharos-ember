@@ -15,6 +15,9 @@ A seed kit is a folder of openly licensed works described by a JSON file
   ipfs      adds the kit to the node's Kubo (IPFS), pinned, and writes the
             kit folder's CID to <kit>.ipfs.json beside the folder
   all       fetch, torrent, seed and ipfs in one go
+  pack      makes a kit of your own folder of openly licensed files: hashes it,
+            writes about/ and MANIFEST.sha256, a torrent with web seeds, seeds
+            it pinned and pins it in IPFS, so the node lists it as a seed kit
 
 MANIFEST.sha256 is byte for byte what this pipeline gives, run in the kit folder:
 
@@ -33,6 +36,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -532,9 +536,11 @@ def pick_piece_length(total: int) -> int:
     return piece
 
 
-def make_torrent(folder: Path, kit: dict, trackers: list[str], piece_len: int | None = None) -> bytes:
+def make_torrent(folder: Path, kit: dict, trackers: list[str], piece_len: int | None = None,
+                 web_seeds: list[str] | None = None) -> bytes:
     """Hybrid v1+v2 torrent of the kit folder. No creation date, so the same
-    files always give the same torrent and infohash."""
+    files always give the same torrent and infohash. Web seeds (BEP 19,
+    `url-list`) sit outside the info dict, so they never change the infohash."""
     files = kit_files(folder, kit)
     sizes = {f: (folder / f).stat().st_size for f in files}
     piece_len = piece_len or pick_piece_length(sum(sizes.values()))
@@ -592,6 +598,8 @@ def make_torrent(folder: Path, kit: dict, trackers: list[str], piece_len: int | 
     if trackers:
         meta["announce"] = trackers[0]
         meta["announce-list"] = [[t] for t in trackers]
+    if web_seeds:
+        meta["url-list"] = list(web_seeds)
     return bencode(meta)
 
 
@@ -625,10 +633,11 @@ def _raw_info(data: bytes) -> bytes:
     raise KitError("no info dict in torrent")
 
 
-def magnet(torrent: bytes, name: str, trackers: list[str]) -> str:
+def magnet(torrent: bytes, name: str, trackers: list[str], web_seeds: list[str] = ()) -> str:
     v1, v2 = infohashes(torrent)
     q = [f"xt=urn:btih:{v1}", f"xt=urn:btmh:1220{v2}", "dn=" + urllib.parse.quote(name)]
     q += ["tr=" + urllib.parse.quote(t, safe="") for t in trackers]
+    q += ["ws=" + urllib.parse.quote(w, safe="") for w in web_seeds]
     return "magnet:?" + "&".join(q)
 
 
@@ -824,18 +833,40 @@ def _ipfs_dir(entries: dict[str, tuple[bytes, int]]) -> tuple[bytes, int]:
     return _cid(_DAG_PB, node), len(node) + sum(entries[n][1] for n in names)
 
 
-def ipfs_tree(folder: Path, kit: dict) -> dict[str, str]:
-    """CID of every file and folder of the kit, keyed by path inside the kit
-    ('' is the kit folder itself). The files are the torrent's files."""
+def _parent_dirs(files) -> list[str]:
+    """Every folder above the given paths (with /), parents before children."""
+    dirs = set()
+    for f in files:
+        parts = f.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+    return sorted(dirs, key=lambda d: (d.count("/"), d.encode("utf-8")))
+
+
+def ipfs_tree_raw(folder: Path, kit: dict) -> dict[str, tuple[bytes, int]]:
+    """(binary CID, DAG size) of every file and folder of the kit, keyed by
+    path inside the kit ('' is the kit folder itself)."""
     found: dict[str, tuple[bytes, int]] = {f: ipfs_file(folder / f) for f in kit_files(folder, kit)}
-    dirs = sorted({str(Path(f).parent).replace("\\", "/") for f in found} - {"."},
-                  key=lambda d: -d.count("/"))
-    for d in dirs + [""]:
+    for d in sorted(_parent_dirs(found), key=lambda d: -d.count("/")) + [""]:
         prefix = d + "/" if d else ""
         kids = {p[len(prefix):]: v for p, v in found.items()
                 if p.startswith(prefix) and p != d and "/" not in p[len(prefix):]}
         found[d] = _ipfs_dir(kids)
-    return {p: cid_text(v[0]) for p, v in found.items()}
+    return found
+
+
+def ipfs_tree(folder: Path, kit: dict) -> dict[str, str]:
+    """CID of every file and folder of the kit, keyed by path inside the kit
+    ('' is the kit folder itself). The files are the torrent's files."""
+    return {p: cid_text(v[0]) for p, v in ipfs_tree_raw(folder, kit).items()}
+
+
+def ipfs_wrapper(kit_name: str, folder_cid: tuple[bytes, int]) -> tuple[bytes, bytes]:
+    """(binary CID, block) of a folder that holds only the kit folder, under
+    its own name. BitTorrent web seeds ask for `<url><torrent name>/<path>`, so
+    a gateway URL ending in this folder's CID serves every file of the kit."""
+    node = _pb_node([(folder_cid[0], kit_name, folder_cid[1])], _pb_int(1, 1))
+    return _cid(_DAG_PB, node), node
 
 
 def ipfs_sidecar(folder: Path, kit: dict) -> Path:
@@ -901,10 +932,10 @@ def _multipart_kit(folder: Path, kit: dict, files: list[str], abs_base: str | No
     seen_dirs = set()
     parts.append((head(root, "application/x-directory") + b"\r\n", None))
     for f in files:
-        d = str(Path(f).parent).replace("\\", "/")
-        if d != "." and d not in seen_dirs:
-            seen_dirs.add(d)
-            parts.append((head(f"{root}/{d}", "application/x-directory") + b"\r\n", None))
+        for d in _parent_dirs([f]):
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                parts.append((head(f"{root}/{d}", "application/x-directory") + b"\r\n", None))
         extra = f"Abspath: {abs_base}/{f}\r\n" if abs_base else ""
         parts.append((head(f"{root}/{f}", "application/octet-stream", extra), folder / f))
     tail = f"--{boundary}--\r\n".encode()
@@ -1004,11 +1035,315 @@ def ipfs_add(args, kit: dict, folder: Path, env: dict) -> bool:
     return True
 
 
+# --------------------------------------------------------------------- pack
+
+# Licenses `pack` accepts. A packed kit holds works under one license; the
+# person packing the folder vouches for it (see README: Pack your own kit).
+PACK_LICENSES = {
+    "public-domain": {
+        "name": "Public domain",
+        "url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "terms": "These works are in the public domain where they were published, as far as the "
+                 "person who packed this kit knows. Check the law where you live before reusing them."},
+    "cc0-1.0": {
+        "name": "CC0 1.0 Universal",
+        "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "terms": "Dedicated to the public domain under CC0: copy, change and share for any purpose, "
+                 "without asking."},
+    "cc-by-4.0": {
+        "name": "Creative Commons Attribution 4.0",
+        "url": "https://creativecommons.org/licenses/by/4.0/",
+        "terms": "Share and adapt for any purpose, with credit to the authors and a link to the license."},
+    "cc-by-sa-4.0": {
+        "name": "Creative Commons Attribution-ShareAlike 4.0",
+        "url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "terms": "Share and adapt for any purpose, with credit; adaptations under the same license."},
+    "cc-by-nc-4.0": {
+        "name": "Creative Commons Attribution-NonCommercial 4.0",
+        "url": "https://creativecommons.org/licenses/by-nc/4.0/",
+        "terms": "Share and adapt with credit, for noncommercial purposes only."},
+    "cc-by-nc-sa-4.0": {
+        "name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0",
+        "url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+        "terms": "Share and adapt with credit, noncommercially, adaptations under the same license."},
+}
+# Public IPFS gateways used as web seeds (path style: <gateway><cid>/...).
+DEFAULT_GATEWAYS = ["https://ipfs.io/ipfs/", "https://dweb.link/ipfs/"]
+_BAD_NAME = re.compile(r'[\x00-\x1f\x7f\\<>:"|?*]')
+_KIT_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
+
+
+def slug(text: str) -> str:
+    out = re.sub(r"[^a-z0-9.]+", "-", text.lower()).strip("-.")
+    return out[:80] or "my-archive"
+
+
+def pack_files(folder: Path) -> list[str]:
+    """The files a packed kit shares: everything under the folder, with /
+    paths, except hidden files and folders, MANIFEST* and about/ at the top
+    (the kit's own), sorted like the torrent sorts them. Refuses what other
+    nodes couldn't store or check: links, empty files, and names Windows or
+    sha256sum can't hold."""
+    files, problems = [], []
+    for root, dirs, names in os.walk(folder, followlinks=False):
+        rel_root = Path(root).relative_to(folder).as_posix()
+        rel_root = "" if rel_root == "." else rel_root + "/"
+        keep_dirs = []
+        for d in sorted(dirs):
+            path = Path(root) / d
+            if d.startswith("."):
+                continue
+            if not rel_root and d == ABOUT:
+                continue
+            if path.is_symlink():
+                problems.append(f"{rel_root}{d}/ is a link; copy the real folder in")
+                continue
+            keep_dirs.append(d)
+        dirs[:] = keep_dirs
+        for n in sorted(names):
+            rel = rel_root + n
+            path = Path(root) / n
+            if n.startswith(".") or (not rel_root and n.startswith("MANIFEST")):
+                continue
+            try:
+                rel.encode("utf-8")
+            except UnicodeEncodeError:
+                problems.append(f"{rel!r}: the name isn't valid UTF-8")
+                continue
+            if _BAD_NAME.search(n) or n.endswith((" ", ".")):
+                problems.append(f"{rel}: the name has a character Windows or sha256sum can't keep "
+                                "(\\ < > : \" | ? * or a control character), or ends in a space or dot")
+            elif path.is_symlink() or not path.is_file():
+                problems.append(f"{rel}: not a regular file (a link?); copy the real file in")
+            elif path.stat().st_size == 0:
+                problems.append(f"{rel}: empty file; remove it")
+            else:
+                files.append(rel)
+    if problems:
+        raise KitError("can't pack this folder:\n  " + "\n  ".join(problems))
+    if not files:
+        raise KitError(f"no files to pack in {folder} (hidden files are left out)")
+    return sorted(files, key=lambda p: [c.encode("utf-8") for c in p.split("/")])
+
+
+def pack_manifest_text(folder: Path, files: list[str]) -> str:
+    """MANIFEST.sha256 for a packed kit: every shared file, with its path, in
+    byte order. `sha256sum -c MANIFEST.sha256` checks it in the kit folder."""
+    ordered = sorted(files, key=lambda p: p.encode("utf-8"))
+    return "".join(f"{sha256_file(folder / f)}  {f}\n" for f in ordered)
+
+
+def pack_verify(folder: Path, files: list[str]) -> bool:
+    path = folder / MANIFEST
+    want = pack_manifest_text(folder, files)
+    have = path.read_text(encoding="utf-8") if path.exists() else ""
+    if have == want:
+        say(f"{MANIFEST}: {len(files)} files OK")
+        return True
+    say(f"{MANIFEST} doesn't match the folder; run pack again")
+    return False
+
+
+def _previous_pack(folder: Path) -> dict:
+    try:
+        with open(folder / ABOUT / "catalog.json", encoding="utf-8") as fh:
+            cat = json.load(fh)
+        return cat if cat.get("packed") else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def pack_kit(name: str, title: str, description: str, license_key: str, files: list[str]) -> dict:
+    """A kit definition for a packed folder, in the shape the rest of this
+    script uses (works by file, one license)."""
+    return {"kit": name, "title": title, "description": description, "packed": True,
+            "works": [{"n": i + 1, "file": f, "license": license_key} for i, f in enumerate(files)],
+            "licenses": {license_key: PACK_LICENSES[license_key]}}
+
+
+def write_pack_about(folder: Path, kit: dict, cids: dict[str, str], extra: dict) -> None:
+    about = folder / ABOUT
+    about.mkdir(exist_ok=True)
+    key = kit["works"][0]["license"]
+    lic = kit["licenses"][key]
+    works = [{"n": w["n"], "file": w["file"], "bytes": (folder / w["file"]).stat().st_size,
+              "sha256": sha256_file(folder / w["file"]), "ipfs": cids[w["file"]], "license": key}
+             for w in kit["works"]]
+    catalog = {"kit": kit["kit"], "title": kit["title"], "description": kit["description"],
+               "packed": True, **extra, "license": key, "licenses": kit["licenses"], "works": works,
+               "ipfs": {"profile": IPFS_PROFILE, "settings": IPFS_SETTINGS,
+                        "folder": f"The kit folder's own CID is in {kit['kit']}.ipfs.json beside "
+                                  "the folder: a folder can't hold its own address."}}
+    _write_text(about / "catalog.json", json.dumps(catalog, indent=2, ensure_ascii=False) + "\n")
+    lines = [f"# {kit['title']} ({kit['kit']})", ""]
+    if kit["description"]:
+        lines += [kit["description"], ""]
+    lines += [f"{len(works)} files, all under {lic['name']} ({lic['url']}).", "",
+              f"Check them with `sha256sum -c {MANIFEST}` in the kit folder. `catalog.json` has",
+              "each file's size, SHA-256 and IPFS address (open one at `ipfs://<cid>`).", "",
+              "| File | Size | IPFS |", "|---|---|---|"]
+    lines += [f"| `{w['file']}` | {w['bytes']} | `{w['ipfs']}` |" for w in works]
+    _write_text(about / "CATALOG.md", "\n".join(lines) + "\n")
+    _write_text(about / "LICENSES.md", f"# License for {kit['kit']}\n\n## {lic['name']}\n\n"
+                f"License: {lic['url']}\n\n{lic['terms']}\n\nEvery file in this kit is under this "
+                "license, as stated by the person who packed it.\n")
+
+
+def web_seed_urls(args, wrapper_cid: str | None) -> list[str]:
+    seeds = []
+    for url in args.web_seed or []:
+        if not re.match(r"^https?://[^\s/]+/", url + "/"):
+            raise KitError(f"--web-seed must be an http(s) URL: {url}")
+        seeds.append(url if url.endswith("/") else url + "/")
+    if wrapper_cid and not args.no_gateway_seeds:
+        for gw in args.gateway or DEFAULT_GATEWAYS:
+            if not re.match(r"^https://[^\s/]+/", gw):
+                raise KitError(f"--gateway must be an https URL like https://ipfs.io/ipfs/: {gw}")
+            seeds.append(gw.rstrip("/") + f"/{wrapper_cid}/")
+    return list(dict.fromkeys(seeds))
+
+
+def pin_wrapper(args, kit: dict, wrapper: tuple[bytes, bytes]) -> str:
+    """Put the web-seed wrapper folder (one block) in Kubo and pin it, so the
+    gateways in the torrent's web seeds can find it through this node."""
+    cid = cid_text(wrapper[0])
+    kubo = Kubo(args.ipfs_api)
+    body, ctype = multipart({}, {"file": ("wrapper", wrapper[1])})
+    got = kubo.call("block/put", params={"cid-codec": "dag-pb", "mhtype": "sha2-256"}, body=body,
+                    headers={"Content-Type": ctype})
+    if not got or got[0].get("Key") != cid:
+        raise KitError(f"Kubo stored the web-seed folder as {got[0].get('Key') if got else '?'}, "
+                       f"expected {cid}")
+    kubo.call("pin/add", [cid], {"recursive": True, "name": kit["kit"] + "-webseed"})
+    return cid
+
+
+def place_for_pack(args, source: Path, name: str, env: dict) -> tuple[Path, bool]:
+    """Where the kit lives: DATA_DIR/library/complete/<name> with --env-file
+    (qBittorrent and Kubo only see the library), else the folder itself.
+    Returns (folder, needs copying)."""
+    if not env.get("DATA_DIR"):
+        return source, False
+    dest = Path(env["DATA_DIR"]) / "library" / "complete" / name
+    if dest.resolve() == source.resolve():
+        return dest, False
+    if dest.exists():
+        raise KitError(f"{dest} already exists. Pack that folder itself, or choose another --name.")
+    return dest, True
+
+
+def copy_into_library(source: Path, dest: Path, files: list[str]) -> None:
+    total = sum((source / f).stat().st_size for f in files)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(dest.parent).free
+    if free < total + (1 << 30):
+        raise KitError(f"not enough room in {dest.parent}: the kit needs {total / 1e9:.2f} GB "
+                       f"and {free / 1e9:.2f} GB is free (1 GB is kept spare)")
+    say(f"copying {len(files)} files ({total / 1e9:.2f} GB) into {dest} ...")
+    tmp = dest.with_name(f".{dest.name}.packing")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    for f in files:
+        target = tmp / f
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / f, target)
+        if sha256_file(source / f) != sha256_file(target):
+            raise KitError(f"the copy of {f} doesn't match the original; nothing was packed")
+    tmp.rename(dest)
+
+
+def pack(args, env: dict) -> int:
+    """Hash a folder of openly licensed files, make a torrent with web seeds,
+    seed it pinned, pin it in IPFS, so the controller lists it as a seed kit."""
+    source = Path(args.pack_dir).expanduser()
+    if not source.is_dir():
+        raise KitError(f"{source} is not a folder")
+    previous = _previous_pack(source)
+    if (source / ABOUT).exists() and not previous:
+        raise KitError(f"{source / ABOUT} is in the way: pack writes the kit's catalog there. "
+                       "Rename it, or move it into a subfolder.")
+    name = args.name or previous.get("kit") or slug(source.resolve().name)
+    if not _KIT_NAME.fullmatch(name):
+        raise KitError(f"--name must be lowercase letters, digits, '-' and '.', up to 80: {name}")
+    license_key = args.license or previous.get("license")
+    if not license_key:
+        raise KitError("say which license the files are under: --license "
+                       + "|".join(PACK_LICENSES) + "\n(pack only shares works you may share)")
+    title = args.title or previous.get("title") or name
+    description = args.description if args.description is not None else previous.get("description", "")
+    files = pack_files(source)
+    folder, copy = place_for_pack(args, source, name, env)
+    total = sum((source / f).stat().st_size for f in files)
+    say(f"{len(files)} files, {total / 1e9:.3f} GB, license {license_key}; kit {name}\n"
+        f"kit folder: {folder}" + (" (copied there; the original stays as it is)" if copy else ""))
+    if args.dry_run:
+        for f in files[:20]:
+            say(f"  {f}")
+        if len(files) > 20:
+            say(f"  ... and {len(files) - 20} more")
+        say("dry run: nothing written")
+        return 0
+    if copy:
+        copy_into_library(source, folder, files)
+
+    kit = pack_kit(name, title, description, license_key, files)
+    # CIDs of the works first, for about/catalog.json; then the manifest and
+    # about/ files; then the whole tree, which covers about/ too.
+    cids = {f: cid_text(ipfs_file(folder / f)[0]) for f in files}
+    extra = {"packed_on": previous.get("packed_on") or time.strftime("%Y-%m-%d")}
+    write_pack_about(folder, kit, cids, extra)
+    (folder / MANIFEST).write_bytes(pack_manifest_text(folder, files).encode("utf-8"))
+    if not pack_verify(folder, files):
+        return 1
+    tree = ipfs_tree_raw(folder, kit)
+    wrapper = ipfs_wrapper(name, tree[""])
+    trackers = [] if args.no_trackers else (args.tracker or DEFAULT_TRACKERS)
+    seeds = web_seed_urls(args, cid_text(wrapper[0]))
+    data = make_torrent(folder, kit, trackers, web_seeds=seeds)
+    torrent_path = Path(args.torrent_out) if args.torrent_out else folder.parent / f"{name}.torrent"
+    torrent_path.write_bytes(data)
+    v1, v2 = infohashes(data)
+    say(f"\nwrote {torrent_path}\n  v1 infohash {v1}\n  v2 infohash {v2}\n"
+        f"  folder CID  {cid_text(tree[''][0])}\n"
+        + "".join(f"  web seed    {w}\n" for w in seeds)
+        + f"  magnet: {magnet(data, name, trackers, seeds)}")
+
+    if not env.get("DATA_DIR"):
+        say("\nBuilt only: with --env-file .env, pack also copies the kit into the library, seeds "
+            "it and pins it in IPFS.")
+        return 0
+    ok = True
+    if not args.no_seed:
+        say("")
+        ok = seed(args, kit, torrent_path, env)
+    if not args.no_ipfs:
+        say("")
+        try:
+            ipfs_add(args, kit, folder, env)
+            wcid = pin_wrapper(args, kit, wrapper)
+            side = ipfs_sidecar(folder, kit)
+            info = json.loads(side.read_text(encoding="utf-8"))
+            info["web_seed_root"] = wcid
+            _write_text(side, json.dumps(info, indent=2, ensure_ascii=False) + "\n")
+            say(f"pinned the web-seed folder {wcid}")
+        except KuboDown as exc:
+            say(f"{exc}.\nThe torrent is fine. Start Kubo with `docker compose up -d ipfs`, then run "
+                f"pack again\n(nothing is copied or hashed twice into the torrent: same files, same infohash).")
+            ok = False
+    if ok:
+        say(f"\n{name} is seeding and pinned. The controller adds it to node-manifest.json at its next\n"
+            "cycle; to do that now: docker exec alexandria-controller python app.py once")
+    return 0 if ok else 1
+
+
 # --------------------------------------------------------------------- CLI
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["fetch", "manifest", "verify", "torrent", "seed", "ipfs", "all"])
+    ap.add_argument("command", choices=["fetch", "manifest", "verify", "torrent", "seed", "ipfs", "all",
+                                        "pack"])
+    ap.add_argument("pack_dir", nargs="?", metavar="FOLDER",
+                    help="pack: the folder of openly licensed files to share as a kit")
     ap.add_argument("--kit", default=str(DEFAULT_KIT), help="kit definition (default: %(default)s)")
     ap.add_argument("--env-file", help="Pharos Ember .env: gives DATA_DIR, QBIT_USER, QBIT_PASS, ARCHIVE_CATEGORY")
     ap.add_argument("--out", help="kit folder (default: DATA_DIR/library/complete/<kit> with --env-file, "
@@ -1038,8 +1373,30 @@ def main(argv=None) -> int:
     ap.add_argument("--ipfs-copy", action="store_true",
                     help="let Kubo keep its own copy of the files instead of reading them from the library")
     ap.add_argument("--no-ipfs", action="store_true", help="all: skip pinning the kit in Kubo")
+    pk = ap.add_argument_group("pack")
+    pk.add_argument("--name", help="kit name (default: the folder's name, lowercased)")
+    pk.add_argument("--title", help="kit title for about/CATALOG.md (default: the name)")
+    pk.add_argument("--description", help="one or two sentences on what the kit holds")
+    pk.add_argument("--license", choices=sorted(PACK_LICENSES),
+                    help="the license every file is under (required the first time)")
+    pk.add_argument("--web-seed", action="append", metavar="URL",
+                    help="an HTTP(S) folder that holds <name>/ with the same files (repeatable)")
+    pk.add_argument("--gateway", action="append", metavar="URL",
+                    help="IPFS gateway for web seeds (default: " + ", ".join(DEFAULT_GATEWAYS) + ")")
+    pk.add_argument("--no-gateway-seeds", action="store_true", help="no IPFS gateway web seeds")
+    pk.add_argument("--no-seed", action="store_true", help="pack: don't add the torrent to qBittorrent")
     args = ap.parse_args(argv)
 
+    if args.command == "pack":
+        if not args.pack_dir:
+            ap.error("pack needs a folder: seedkit.py pack ./my-archive --license ...")
+        try:
+            return pack(args, read_env(args.env_file))
+        except KitError as exc:
+            say(f"error: {exc}")
+            return 1
+    if args.pack_dir:
+        ap.error(f"{args.command} takes no folder (use --out)")
     try:
         kit = load_kit(Path(args.kit))
         env = read_env(args.env_file)

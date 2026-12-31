@@ -99,3 +99,26 @@ def test_kiwix_catalog_with_direct_zim_links():
     out = sources.expand("https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50", s)
     # a .zim elsewhere has no known .torrent beside it, so it is left out
     assert [c.url for c in out] == ["https://download.kiwix.org/zim/zimit/php.net_en_all_2024-08.zim.torrent"]
+
+
+def test_starter_lines_in_feeds_txt():
+    """The starter books at the top of feeds.txt: pinned, one Kiwix catalog
+    entry each, which becomes the .torrent beside the .zim. The answer below
+    is the catalog's real reply for gutenberg_en_lcc-p (Dec 31, 2026), cut down."""
+    import os
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "feeds.txt")
+    lines = sources.read_feed_lines(path)
+    starters = [ln for ln in lines if ln.startswith("keep https://library.kiwix.org/catalog/v2/entries?name=")]
+    assert len(starters) == 3
+    assert lines[:3] == starters                     # first in the file, before the big feeds
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"><totalResults>1</totalResults><entry>
+      <name>gutenberg_en_lcc-p</name>
+      <link type="text/html" href="https://browse.library.kiwix.org/content/gutenberg_en_lcc-p_2026-11a" />
+      <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
+            href="https://lb.download.kiwix.org/zim/books/gutenberg_en_lcc-p_2026-11a.zim" length="40686240" />
+    </entry></feed>"""
+    url = starters[0][5:]
+    out = sources.expand(starters[0], Session({url: Resp(atom)}))
+    assert out == [sources.Candidate(
+        "https://download.kiwix.org/zim/books/gutenberg_en_lcc-p_2026-11a.zim.torrent", True, url)]

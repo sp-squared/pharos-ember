@@ -1,0 +1,571 @@
+# Pharos Ember for umbrelOS: the stack of homelab/compose.yaml in Umbrel's
+# app format. umbrelOS has no settings form, so the VPN comes from a WireGuard
+# config file the user puts in Downloads/pharos-ember/vpn/wg0.conf with the
+# Files app, and the qBittorrent password and Torznab key come from Umbrel's
+# per-app secrets. Without wg0.conf Gluetun doesn't start, and nothing that
+# shares does either. See homelab/README.md.
+
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: pharos-ember_torznab_1
+      APP_PORT: 9090
+      PROXY_AUTH_ADD: "true"
+      PROXY_AUTH_WHITELIST: "/api*"
+
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.4@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - VPN_INTERFACE=tun0
+    ports:
+      - 9192:8080
+      - 9193:8082
+    volumes:
+      - ${APP_DATA_DIR}/data/gluetun:/gluetun
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember/vpn:/gluetun/wireguard:ro
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 3m
+      retries: 3
+    restart: on-failure
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:5.3.2_v2.1.3-ls497@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        cat > /tmp/webui_login.py <<'PHAROS_LOGIN'
+        #!/usr/bin/env python3
+        """Set qBittorrent's WebUI login from .env before qBittorrent starts.
+
+        The node's docker-compose.yml runs this inside the qbittorrent container on
+        every start, just before the image's own /init:
+
+            entrypoint: ["/bin/sh", "-c", "python3 /pharos/webui_login.py; exec /init"]
+
+        It writes QBIT_USER and QBIT_PASS into /config/qBittorrent/qBittorrent.conf
+        (the password as qBittorrent's own PBKDF2 hash), so qBittorrent never starts
+        with a temporary password and nobody has to copy one from `docker logs`.
+
+        Safe on every start: when the file already holds that user and a hash of that
+        password, it changes nothing. When QBIT_PASS changes in .env, Compose recreates
+        the container (QBIT_PASS is in its environment) and the new password is written
+        before qBittorrent reads the file. The rest of the archival settings go through
+        the Web API: the controller applies them each time it starts.
+
+        Standard library only (the linuxserver image ships Python 3). It never prints
+        the password and never stops qBittorrent from starting: on any problem it
+        explains and leaves the file as it was.
+        """
+        from __future__ import annotations
+
+        import base64
+        import hashlib
+        import hmac
+        import os
+        import re
+        import shutil
+        import sys
+        import tempfile
+
+        CONF = os.environ.get("QBIT_CONF", "/config/qBittorrent/qBittorrent.conf")
+        DEFAULTS = os.environ.get("QBIT_DEFAULT_CONF", "/defaults/qBittorrent.conf")
+        # Before its first start qBittorrent keeps the login in [Preferences] as
+        # WebUI\Username and WebUI\Password_PBKDF2; on that start it moves them to a
+        # [WebUI] section as Username and Password_PBKDF2 (settings migration 12).
+        OLD_PLACE = ("[Preferences]", "WebUI\\Username", "WebUI\\Password_PBKDF2")
+        NEW_PLACE = ("[WebUI]", "Username", "Password_PBKDF2")
+        ITERATIONS = 100_000            # what qBittorrent uses (PBKDF2-HMAC-SHA512, 64-byte key)
+        MIN_LENGTH = 6                  # qBittorrent refuses shorter WebUI passwords
+        HASH_RE = re.compile(r'^"?@ByteArray\(([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)\)"?$$')
+
+
+        def say(msg: str) -> None:
+            print(f"[pharos-ember] webui login: {msg}", flush=True)
+
+
+        def pbkdf2(password: str, salt: bytes) -> bytes:
+            return hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, ITERATIONS, 64)
+
+
+        def hash_value(password: str, salt: bytes | None = None) -> str:
+            """The value qBittorrent stores for a password: "@ByteArray(salt:key)" in base64."""
+            salt = os.urandom(16) if salt is None else salt
+            key = pbkdf2(password, salt)
+            return '"@ByteArray({}:{})"'.format(base64.b64encode(salt).decode(),
+                                                base64.b64encode(key).decode())
+
+
+        def matches(stored: str | None, password: str) -> bool:
+            m = HASH_RE.match((stored or "").strip())
+            if not m:
+                return False
+            try:
+                salt, key = base64.b64decode(m.group(1)), base64.b64decode(m.group(2))
+            except ValueError:
+                return False
+            return hmac.compare_digest(pbkdf2(password, salt), key)
+
+
+        def read_values(lines: list[str], section: str) -> dict:
+            """Keys of one section (as written, backslashes and all)."""
+            out, inside = {}, False
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    inside = s == section
+                elif inside and "=" in s:
+                    k, v = s.split("=", 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+
+        def has_section(lines: list[str], section: str) -> bool:
+            return any(ln.strip() == section for ln in lines)
+
+
+        def login_place(lines: list[str]) -> tuple[str, str, str]:
+            """Where this file keeps the login: the [WebUI] section once qBittorrent has
+            migrated its settings, else the older keys in [Preferences]."""
+            migrated = has_section(lines, NEW_PLACE[0]) or bool(read_values(lines, "[Meta]").get("MigrationVersion"))
+            return NEW_PLACE if migrated else OLD_PLACE
+
+
+        def set_values(lines: list[str], section: str, values: dict) -> list[str]:
+            """Replace or add keys in a section; add the section if it's missing."""
+            todo = dict(values)
+            out, inside, section_at = [], False, None
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    if inside and todo:                       # end of [Preferences]: add the rest
+                        at = section_end(out)
+                        out[at:at] = [f"{k}={v}\n" for k, v in todo.items()]
+                        todo = {}
+                    inside = s == section
+                    if inside:
+                        section_at = len(out)
+                    out.append(ln)
+                    continue
+                if inside and "=" in s:
+                    k = s.split("=", 1)[0].strip()
+                    if k in todo:
+                        out.append(f"{k}={todo.pop(k)}\n")
+                        continue
+                out.append(ln)
+            if todo:
+                if section_at is None:
+                    if out and not out[-1].endswith("\n"):
+                        out[-1] += "\n"
+                    if out and out[-1].strip():
+                        out.append("\n")
+                    out.append(section + "\n")
+                    out += [f"{k}={v}\n" for k, v in todo.items()]
+                else:                                          # the section was the last one
+                    at = section_end(out)
+                    out[at:at] = [f"{k}={v}\n" for k, v in todo.items()]
+            return out
+
+
+        def section_end(out: list[str]) -> int:
+            """Insert point after the last non-blank line written so far."""
+            i = len(out)
+            while i > 0 and not out[i - 1].strip():
+                i -= 1
+            if i > 0 and not out[i - 1].endswith("\n"):
+                out[i - 1] += "\n"
+            return i
+
+
+        def write_atomic(path: str, lines: list[str]) -> None:
+            folder = os.path.dirname(path)
+            fd, tmp = tempfile.mkstemp(prefix=".qBittorrent.conf.", dir=folder)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.writelines(lines)
+                if os.path.exists(path):
+                    shutil.copymode(path, tmp)
+                else:
+                    os.chmod(tmp, 0o644)
+                os.replace(tmp, path)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+            give_to_app_user(path)
+
+
+        def give_to_app_user(*paths: str) -> None:
+            uid, gid = os.environ.get("PUID"), os.environ.get("PGID")
+            if not (uid and gid and hasattr(os, "geteuid") and os.geteuid() == 0):
+                return
+            for p in paths:
+                try:
+                    os.chown(p, int(uid), int(gid))
+                except (OSError, ValueError):
+                    pass                     # the image's own init sets ownership of /config too
+
+
+        def run(env: dict | None = None) -> str:
+            """Returns what happened: 'unchanged', 'written', or 'skipped'."""
+            env = os.environ if env is None else env
+            user = (env.get("QBIT_USER") or "").strip() or "admin"
+            password = env.get("QBIT_PASS") or ""
+            if not password:
+                say("QBIT_PASS is empty in .env, so qBittorrent will print a temporary "
+                    "password in its log. Set QBIT_PASS (6+ characters) and run "
+                    "`docker compose up -d` again.")
+                return "skipped"
+            if len(password) < MIN_LENGTH:
+                say(f"QBIT_PASS is shorter than {MIN_LENGTH} characters, which qBittorrent "
+                    "refuses; the login was not changed.")
+                return "skipped"
+
+            if os.path.exists(CONF):
+                with open(CONF, encoding="utf-8", errors="surrogateescape") as fh:
+                    lines = fh.readlines()
+            else:
+                os.makedirs(os.path.dirname(CONF), exist_ok=True)
+                give_to_app_user(os.path.dirname(CONF))
+                lines = []
+                if os.path.exists(DEFAULTS):          # the image's own first-start settings
+                    with open(DEFAULTS, encoding="utf-8", errors="surrogateescape") as fh:
+                        lines = fh.readlines()
+
+            section, user_key, pass_key = login_place(lines)
+            have = read_values(lines, section)
+            if have.get(user_key) == user and matches(have.get(pass_key), password):
+                say(f"{user} with the password from .env is already set")
+                return "unchanged"
+            write_atomic(CONF, set_values(lines, section, {user_key: user, pass_key: hash_value(password)}))
+            say(f"set the WebUI login to {user} with the password from .env")
+            return "written"
+
+
+        def main() -> int:
+            try:
+                run()
+            except Exception as exc:          # never keep qBittorrent from starting
+                say(f"could not set the login ({exc.__class__.__name__}: {exc}); "
+                    "qBittorrent starts with the settings it had")
+            return 0
+
+
+        if __name__ == "__main__":
+            sys.exit(main())
+        PHAROS_LOGIN
+        python3 /tmp/webui_login.py
+        exec /init
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - WEBUI_PORT=8080
+      - QBIT_USER=admin
+      - QBIT_PASS=${APP_PASSWORD}
+    volumes:
+      - ${APP_DATA_DIR}/data/qbittorrent:/config
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: on-failure
+
+  archive-controller:
+    image: ghcr.io/sp-squared/pharos-ember-controller:0.1.0
+    command:
+      - /bin/sh
+      - -c
+      - |
+        if [ -d /config ] && [ ! -e /config/feeds.txt ]; then
+        cat > /config/feeds.txt <<'PHAROS_FEEDS'
+        # Sources the allocator seeds from. One per line; `#` starts a comment.
+        # Put `keep ` in front of a line to pin what it yields (added first, never pruned).
+        # Only list openly licensed or public-domain collections.
+        #
+        #   https://.../file.torrent         one torrent
+        #   magnet:?xt=urn:btih:...          one magnet link
+        #   https://.../feed                 RSS, Atom or OPDS feed of torrents (Kiwix catalog works)
+        #   https://.../list.txt             plain list of .torrent links
+        #   ia:<identifier>                  one Internet Archive item
+        #   ia-search:<query>                Internet Archive advanced-search query
+
+        # Starter books: small, so a new node finishes its first downloads within
+        # minutes and they open in the Kiwix reader (http://localhost:8081). Each line
+        # asks the Kiwix catalog for the newest version of one book (the controller
+        # fetches the .torrent beside it on download.kiwix.org). `keep` adds them
+        # before everything else. Sizes on Dec 31, 2026:
+        #   Project Gutenberg, Language and literature    41 MB   public domain
+        #   Project Gutenberg, Law                        218 MB   public domain
+        #   Wikipedia, top 100 articles with pictures     365 MB   CC BY-SA 4.0
+        # A pinned book stays when a newer version comes out, so these add up slowly
+        # (up to about 2 GB a year). Once your node has its first books you can take
+        # `keep` off these lines, or delete them.
+        keep https://library.kiwix.org/catalog/v2/entries?name=gutenberg_en_lcc-p
+        keep https://library.kiwix.org/catalog/v2/entries?name=gutenberg_en_lcc-k
+        keep https://library.kiwix.org/catalog/v2/entries?name=wikipedia_en_100
+
+        # Kiwix: English ZIMs from the official catalog (Wikimedia projects, Gutenberg, etc.)
+        https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+
+        # Internet Archive: Project Gutenberg public-domain texts
+        ia-search:collection:gutenberg AND mediatype:texts
+
+        # Collections: a line `collection NAME SIZE` gives the sources under it (up to
+        # the next collection line) at most SIZE of MAX_STORAGE_GB, as a share (60%)
+        # or a size (200GB), so one huge source can't crowd out the small ones. Lines
+        # above the first collection line are limited by MAX_STORAGE_GB only.
+        # `python app.py collections` shows what each one holds. For example:
+        #   collection wikimedia 60%
+        #   https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50
+        #   collection books 40%
+        #   ia-search:collection:gutenberg AND mediatype:texts
+
+        # Seed kits (seed-kits/README.md) are added by seed-kits/seedkit.py, not here.
+        # On another node, pin a kit with its magnet link:
+        # keep magnet:?xt=urn:btih:...
+
+        # Example of a pinned book you always want offline (pick a real file from
+        # https://download.kiwix.org/zim/ and add .torrent to its name):
+        # keep https://download.kiwix.org/zim/wikibooks/<file>.zim.torrent
+        PHAROS_FEEDS
+        chown "$${PUID:-1000}:$${PGID:-1000}" /config/feeds.txt || true
+        echo "wrote a starting feeds.txt; edit it to choose what this node seeds"
+        fi
+        exec python app.py
+    network_mode: "service:gluetun"
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+    environment:
+      - QBIT_URL=http://localhost:8080
+      - QBIT_USER=admin
+      - QBIT_PASS=${APP_PASSWORD}
+      - MAX_STORAGE_GB=500
+      - MIN_FREE_GB=20
+      - CATEGORY=archive-seed
+      - STATE_FILE=/data/state.json
+      - VPN_GUARD=true
+      - VPN_INTERFACE=tun0
+      - PUID=1000
+      - PGID=1000
+    volumes:
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/downloads
+      - ${APP_DATA_DIR}/data/controller:/data
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember/settings:/config
+      - ${APP_DATA_DIR}/data/reader-status:/reader-status
+    restart: on-failure
+
+  kiwix-reader:
+    image: ghcr.io/kiwix/kiwix-serve:4.0.0@sha256:7fb50a2b81e5806c63393c51d5777c71f18611b099ce90695e5cb973447a4ee3
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Runs kiwix-serve on every finished .zim under ZIM_DIR and restarts it when
+        # that set of files changes. Passing the files directly works on kiwix-serve
+        # 3.x and 4.x alike (4.0 dropped the old library.xml format).
+        # Partial downloads never appear here: qBittorrent keeps them in incomplete/.
+        # Every check it also writes STATUS_FILE (when set): what it serves and
+        # whether kiwix-serve answers, for the controller's `python app.py check`.
+        set -u
+        ZIM_DIR=$${ZIM_DIR:-/data/complete}
+        PORT=$${PORT:-8080}
+        CHECK=$${CHECK_SECONDS:-60}
+        STATUS_FILE=$${STATUS_FILE:-}
+        pid=""
+        current=""
+        state=starting
+        status_warned=""
+        since=$$(date +%s)
+
+        log() { echo "$$(date '+%Y-%m-%d %H:%M:%S') reader: $$*"; }
+        zims() { find "$$ZIM_DIR" -type f -name '*.zim' 2>/dev/null | sort; }
+        stop() { [ -n "$$pid" ] && kill "$$pid" 2>/dev/null && wait "$$pid" 2>/dev/null; pid=""; }
+        trap 'stop; state=stopped; write_status; exit 0' TERM INT
+
+        # kiwix-serve answers on its port? (busybox wget or curl, whichever the image has)
+        http_check() {
+          if command -v wget >/dev/null 2>&1; then
+            wget -q -T 5 -O /dev/null "http://127.0.0.1:$$PORT/" 2>/dev/null && echo ok || echo fail
+          elif command -v curl >/dev/null 2>&1; then
+            curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$$PORT/" 2>/dev/null && echo ok || echo fail
+          else
+            echo unknown
+          fi
+        }
+
+        write_status() {
+          [ -n "$$STATUS_FILE" ] || return 0
+          alive=0; http=none
+          if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then alive=1; http=$$(http_check); fi
+          tmp="$$STATUS_FILE.tmp"
+          if ( {
+            echo "updated=$$(date +%s)"
+            echo "state=$$state"
+            echo "since=$$since"
+            echo "check_seconds=$$CHECK"
+            echo "zim_dir=$$ZIM_DIR"
+            echo "running=$$alive"
+            echo "http=$$http"
+            if [ -n "$$current" ]; then printf '%s\n' "$$current" | sed 's/^/book=/'; fi
+          } > "$$tmp" ) 2>/dev/null && mv -f "$$tmp" "$$STATUS_FILE" 2>/dev/null; then
+            status_warned=""
+          elif [ -z "$$status_warned" ]; then
+            # say it once, not every minute; the controller opens the folder when it starts
+            log "can't write $$STATUS_FILE ($$(id -un 2>/dev/null || id -u) can't write there); restart the controller: docker compose restart archive-controller"
+            status_warned=1
+          fi
+          return 0
+        }
+
+        while :; do
+          current=$$(zims)
+          since=$$(date +%s)
+          if [ -z "$$current" ]; then
+            state=empty
+            log "no finished .zim files in $$ZIM_DIR yet; checking again in $${CHECK}s (EPUBs and other books open from the search page on port 9090)"
+          else
+            state=serving
+            set --
+            while IFS= read -r f; do set -- "$$@" "$$f"; done <<LIST
+        $$current
+        LIST
+            log "serving $$# ZIM file(s) on port $$PORT"
+            kiwix-serve --port="$$PORT" "$$@" &
+            pid=$$!
+          fi
+          write_status
+          # wait until the set of books changes, or kiwix-serve stops
+          while :; do
+            sleep "$$CHECK" &
+            wait $$!
+            if [ -n "$$pid" ] && ! kill -0 "$$pid" 2>/dev/null; then
+              log "kiwix-serve stopped; starting it again"; pid=""; break
+            fi
+            [ "$$(zims)" = "$$current" ] || { log "books changed; reloading"; stop; break; }
+            write_status
+          done
+        done
+    environment:
+      - ZIM_DIR=/data/complete
+      - CHECK_SECONDS=60
+      - STATUS_FILE=/status/reader.status
+    depends_on:
+      archive-controller:
+        condition: service_healthy
+    ports:
+      - 9191:8080
+    volumes:
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/data:ro
+      - ${APP_DATA_DIR}/data/reader-status:/status
+    restart: on-failure
+
+  ipfs:
+    image: ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        cat > /container-init.d/050-pharos-ember.sh <<'PHAROS_INIT'
+        #!/bin/sh
+        # Pharos Ember settings for Kubo. The kubo image runs this from
+        # /container-init.d on every start, before the daemon, so edits here take
+        # effect with `docker compose restart ipfs`.
+        set -e
+
+        # The gateway moves to 8082: Kubo shares gluetun's network with qBittorrent,
+        # whose WebUI already has 8080. Compose publishes both ports on 127.0.0.1 only.
+        ipfs config Addresses.Gateway /ip4/0.0.0.0/tcp/8082
+        ipfs config Addresses.API /ip4/0.0.0.0/tcp/5001
+
+        # Seed kits are added by reference (filestore): Kubo reads their blocks from
+        # the library files instead of keeping a second copy.
+        ipfs config --json Experimental.FilestoreEnabled true
+
+        # Behind the VPN there is no LAN to find peers on.
+        ipfs config --json Discovery.MDNS.Enabled false
+
+        # The same CIDs as seed-kits/seedkit.py for anything added through the WebUI
+        # or `ipfs add` too (IPIP-499's unixfs-v1-2025: CIDv1, raw leaves, 1 MiB chunks).
+        # Applied once: each apply also leaves a backup copy of the config.
+        if [ "$$(ipfs config Import.UnixFSChunker 2>/dev/null)" != "size-1048576" ]; then
+          ipfs config profile apply unixfs-v1-2025 >/dev/null
+        fi
+
+        # Keep a home PC's share small: memory for Kubo's peer connections.
+        ipfs config Swarm.ResourceMgr.MaxMemory "$${IPFS_MAX_MEMORY:-512MB}"
+
+        # Kubo shares Gluetun's network namespace. If Gluetun restarts outside Compose
+        # (docker restart, a crash, Docker Desktop restarting), Kubo is left in the old
+        # namespace with only loopback: Kubo's own healthcheck still passes, but the
+        # host's published ports 5001 and 8082 point into Gluetun's new namespace where
+        # nothing listens (the WebUI can still load from cache and then blame CORS).
+        # When our namespace loses its default route, shut down the daemon so Docker's
+        # `restart: unless-stopped` policy restarts the container on Gluetun's current
+        # namespace. Use `ipfs shutdown` rather than signalling PID 1, because this
+        # script runs as the unprivileged `ipfs` user while PID 1 (tini) is root.
+        (
+          missed=0
+          while sleep "$${IPFS_NET_CHECK_SECONDS:-15}"; do
+            if ip route show default 2>/dev/null | grep -q .; then
+              missed=0
+            else
+              missed=$$((missed + 1))
+              if [ "$$missed" -ge 4 ]; then
+                echo "ipfs: lost the shared network route for ~1 min (VPN gateway restarted?); restarting Kubo" >&2
+                if ipfs --api=/ip4/127.0.0.1/tcp/5001 shutdown; then
+                  exit 0
+                fi
+                missed=0
+              fi
+            fi
+          done
+        ) &
+        PHAROS_INIT
+        chmod 755 /container-init.d/050-pharos-ember.sh
+        exec /sbin/tini -- /usr/local/bin/start_ipfs daemon --migrate=true --agent-version-suffix=docker
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      - IPFS_PROFILE=server
+      - IPFS_MAX_MEMORY=512MB
+      - GOMEMLIMIT=900MiB
+    volumes:
+      - ${APP_DATA_DIR}/data/ipfs:/data/ipfs
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/data/library:ro
+    restart: on-failure
+
+  torznab:
+    image: ghcr.io/sp-squared/pharos-ember-torznab:0.1.0
+    environment:
+      - API_KEY=${APP_SEED}
+      - PUID=1000
+      - PGID=1000
+      - LIBRARY_DIR=/library/complete
+      - READER_PORT=9191
+      - IPFS_GATEWAY_PORT=9193
+    volumes:
+      - ${APP_DATA_DIR}/data/torznab:/data
+      - ${UMBREL_ROOT}/data/storage/downloads/pharos-ember:/library:ro
+    restart: on-failure
