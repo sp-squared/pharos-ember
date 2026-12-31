@@ -13,6 +13,11 @@
 # .env sets COMPOSE_FILE, so `docker compose up -d` also loads
 # gluetun/docker-compose.gluetun.yml (VPN keys, port forwarding, port-sync).
 #
+# One command: `docker compose up -d`. qBittorrent's login comes from .env
+# and the controller applies the rest of its settings, so there is no setup
+# script to run. Check the whole node with:
+#   docker compose exec archive-controller python app.py check
+#
 # No VPN account yet? Test without one:
 #   docker compose -f docker-compose.yml -f docker-compose.novpn.yml up -d
 
@@ -31,6 +36,7 @@ services:
       - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:-}
       - SERVER_COUNTRIES=${SERVER_COUNTRIES:-}
       - VPN_PORT_FORWARDING=${VPN_PORT_FORWARDING:-off}
+      - VPN_INTERFACE=tun0                         # the controller's VPN guard and port-sync check this name
       - TZ=${TZ:-America/Los_Angeles}
     # Every container on gluetun's network shares these ports, so they are
     # published here and nowhere else.
@@ -65,12 +71,21 @@ services:
       - TZ=${TZ:-America/Los_Angeles}
       - WEBUI_PORT=8080
       - TORRENTING_PORT=${TORRENT_PORT:-6881}
+      # the WebUI login, written into qBittorrent's settings before it starts
+      # (and a change here recreates the container, so a new password applies)
+      - QBIT_USER=${QBIT_USER:-admin}
+      - QBIT_PASS=${QBIT_PASS:-}
+    # First the login from .env (qbittorrent/webui_login.py: changes nothing
+    # when it's already set, never blocks the start), then the image's own init.
+    # The controller applies the rest of the settings when it starts.
+    entrypoint: ["/bin/sh", "-c", "python3 /pharos/webui_login.py; exec /init"]
     volumes:
       # qBittorrent's own settings live in a Docker volume: on a Windows folder
       # mount its lock file goes stale and it loops on "LocalPeer: failed to
       # connect to server". Torrents and books stay in DATA_DIR.
       - qbit-config:/config
       - ${DATA_DIR:?set DATA_DIR in .env}/library:/downloads
+      - ./qbittorrent/webui_login.py:/pharos/webui_login.py:ro
     healthcheck:
       test: ["CMD-SHELL", "nc -z localhost 8080 || exit 1"]
       interval: 15s
@@ -101,6 +116,7 @@ services:
       - CHECK_INTERVAL_SECONDS=${CHECK_INTERVAL_SECONDS:-3600}
       - PRUNE_WELL_SEEDED=${PRUNE_WELL_SEEDED:-false}
       - PRUNE_SEEDERS=${PRUNE_SEEDERS:-10}
+      - PRUNE_FOR_SEEDERS=${PRUNE_FOR_SEEDERS:-2}
       - OVER_QUOTA_ACTION=${OVER_QUOTA_ACTION:-stop}
       - CATEGORY=${ARCHIVE_CATEGORY:-archive-seed}
       # speed limits, applied to qBittorrent each time the controller starts
@@ -122,6 +138,18 @@ services:
       - FEDERATION_TARGET_COPIES=${FEDERATION_TARGET_COPIES:-3}
       - PEER_IMPORT_MAX_GB=${PEER_IMPORT_MAX_GB:--1}
       - PEER_IMPORT_MAX_PER_CYCLE=${PEER_IMPORT_MAX_PER_CYCLE:-5}
+      # VPN guard (controller/vpnguard.py): stops every torrent while the
+      # tunnel is down and starts them again when it's back
+      - VPN_GUARD=${VPN_GUARD:-true}
+      - VPN_INTERFACE=tun0
+      - VPN_GUARD_GRACE_SECONDS=${VPN_GUARD_GRACE_SECONDS:-30}
+      # rare torrents pinned in IPFS by reference (controller/rarepin.py)
+      - IPFS_PIN_RARE=${IPFS_PIN_RARE:-false}
+      - IPFS_RARE_SEEDERS=${IPFS_RARE_SEEDERS:-2}
+      - IPFS_PIN_ITEM_MAX_GB=${IPFS_PIN_ITEM_MAX_GB:-20}
+      - IPFS_PIN_TOTAL_MAX_GB=${IPFS_PIN_TOTAL_MAX_GB:-200}
+      - IPFS_PIN_PER_CYCLE=${IPFS_PIN_PER_CYCLE:-1}
+      - SWARM_CHECK_HOURS=${SWARM_CHECK_HOURS:-24}
       - STATE_FILE=/data/state.json
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -133,6 +161,9 @@ services:
       - controller-data:/data
       - ./feeds.txt:/config/feeds.txt:ro
       - ./peers.txt:/config/peers.txt:ro
+      # the Kiwix reader's state, for `python app.py check`; read-write only so the
+      # controller can let the reader (an unprivileged user) write into it
+      - reader-status:/reader-status
     deploy:
       resources:
         limits:
@@ -148,6 +179,7 @@ services:
     volumes:
       - ${DATA_DIR}/library:/data:ro
       - ./kiwix/reader.sh:/reader.sh:ro
+      - reader-status:/status                    # what it serves, read by `python app.py check`
     # Serves every finished book in library/complete and restarts kiwix-serve
     # when books are added or removed. Partial downloads stay in incomplete/,
     # so the reader never sees them. (kiwix-serve 4.0 no longer reads the old
@@ -156,6 +188,7 @@ services:
     environment:
       - ZIM_DIR=/data/complete
       - CHECK_SECONDS=60
+      - STATUS_FILE=/status/reader.status
     ports:
       - "${READER_BIND:-127.0.0.1}:8081:8080"
     deploy:
@@ -234,3 +267,4 @@ volumes:
   qbit-config:
   controller-data:
   torznab-data:
+  reader-status:
