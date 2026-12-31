@@ -116,7 +116,8 @@ also use your VPN account elsewhere (on your router, say), make a separate
 WireGuard key for this node so the two don't knock each other off. `.env` sets `COMPOSE_FILE`, so every `docker compose` command
 also loads `gluetun/docker-compose.gluetun.yml`. `gluetun/NOTES.md` explains
 port forwarding, `gluetun/verify-vpn.sh` checks that traffic really leaves
-through the VPN, and `gluetun/tailscale/` adds optional remote access.
+through the VPN, and `gluetun/tailscale/` opens the search page and reader on
+your own devices over Tailscale (see gluetun/NOTES.md).
 
 ### 2. Start qBittorrent first and set it up
 
