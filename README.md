@@ -68,7 +68,8 @@ Seeding rules: share limits (ratio, seeding time) are off, so nothing stops
 seeding on its own, and by default the controller never deletes anything. A
 torrent with no seeders or a dead tracker keeps seeding, because archive
 swarms depend on peers that come back now and then. Torrents with few seeders
-are added first. If the node ever goes over `MAX_STORAGE_GB`, it stops the
+are added first (and, when you list other nodes in `peers.txt`, those held by
+the fewest of them; see [Node manifest](#node-manifest-sharing-with-other-nodes)). If the node ever goes over `MAX_STORAGE_GB`, it stops the
 unfinished torrents that pushed it over and restarts them once they fit
 (`OVER_QUOTA_ACTION`). Removing well-seeded torrents to make room is off
 unless you set `PRUNE_WELL_SEEDED=true`, and torrents tagged `alexandria-keep`
@@ -242,10 +243,24 @@ docker exec alexandria-controller python app.py peers
 ```
 
 shows each node, when it was last read, how many items and seed kits it
-lists, and how many of those this node holds too. For now that is all: no
-work a peer lists is downloaded. The next stages use these lists to add the
-works with the fewest copies first (`coverage`), and to let trusted nodes
-add works this node doesn't list (`mirror`, with caps).
+lists, and how many of those this node holds too.
+
+### Filling gaps: fewest copies first
+
+The controller uses those lists to decide what to add next from its **own**
+`feeds.txt`: pinned (`keep`) works first, as before; then the works held by
+the fewest other nodes; then, among works with the same count, the ones with
+the fewest seeders in their swarm. A work that `FEDERATION_TARGET_COPIES`
+(3) or more other nodes already hold counts as covered and waits behind the
+rest. Only nodes read within `PEER_STALE_DAYS` (7) count. The log notes how
+many other nodes hold each work it adds.
+
+This only changes the order. A peer's list never makes this node add
+something its own feeds don't list, and it never makes it remove anything:
+`PRUNE_WELL_SEEDED` still looks only at swarm seeders, because a node's list
+is its own claim. `FEDERATION_TARGET_COPIES=0` turns the ordering off. The
+next stage lets nodes you mark `mirror` add works this node doesn't list,
+with caps.
 
 Peers find each other only through `peers.txt`: there is no public directory
 and no automatic discovery, so only nodes you list are read.

@@ -234,6 +234,14 @@ class StateDB:
                 self.db.execute("DELETE FROM peer_items WHERE address=?", (a,))
                 self.db.execute("DELETE FROM peers WHERE address=?", (a,))
 
+    def peer_copies(self, since: float) -> dict[str, int]:
+        """{v1 infohash: how many peers list it}, counting only peers whose
+        list was read at or after `since` (stale peers don't count)."""
+        rows = self.db.execute(
+            "SELECT i.ih, COUNT(DISTINCT i.address) n FROM peer_items i JOIN peers p USING(address) "
+            "WHERE i.ih IS NOT NULL AND p.last_ok_at >= ? GROUP BY i.ih", (since,))
+        return {r["ih"]: r["n"] for r in rows}
+
     def peer_overlap(self, address: str) -> int:
         """How many of a peer's items this node holds too (in the client)."""
         q = ("SELECT COUNT(*) FROM peer_items p JOIN torrents t ON t.infohash = p.ih "
