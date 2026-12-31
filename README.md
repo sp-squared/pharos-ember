@@ -233,6 +233,61 @@ Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in
 Gluetun's shared network, so the gateway here is on **8082**. Opening
 http://localhost:8080/ipfs/... reaches qBittorrent, not IPFS.
 
+## Image versions and updates
+
+Every image is pinned to an exact version and its digest, so `docker compose
+pull` and a rebuild get the same bits every time. Nothing changes until you
+change a line here.
+
+| Service | Image | Pinned to | File |
+|---|---|---|---|
+| gluetun | `qmcgaw/gluetun` | v3.41.4 | `docker-compose.yml` |
+| qbittorrent | `lscr.io/linuxserver/qbittorrent` | 5.3.2_v2.1.3-ls497 | `docker-compose.yml`, `qbittorrent/compose.qbittorrent.yml` |
+| kiwix-reader | `ghcr.io/kiwix/kiwix-serve` | 4.0.0 | `docker-compose.yml` |
+| ipfs | `ipfs/kubo` | v0.43.2 | `docker-compose.yml` |
+| port-sync | `curlimages/curl` | 8.24.0 | `gluetun/docker-compose.gluetun.yml` |
+| tailscale (optional) | `tailscale/tailscale` | v1.104.7 (stable) | `gluetun/tailscale/docker-compose.tailscale.yml` |
+| archive-controller, torznab | `python` (base image) | 3.12.16-slim-trixie | `controller/Dockerfile`, `torznab/Dockerfile` |
+
+Python packages are pinned too, in each `requirements.txt`.
+
+A pinned line reads `image: name:tag@sha256:digest`. Docker uses the digest;
+the tag is there so a person can read it. If the two ever disagree, the
+digest wins.
+
+### Updating one image
+
+1. Read the project's release notes for the new version, and pick a version
+   tag, not a moving one like `latest`, `release` or `stable`.
+2. Look up its digest:
+
+   ```powershell
+   docker buildx imagetools inspect qmcgaw/gluetun:v3.41.5 --format "{{json .Manifest.Digest}}"
+   ```
+
+3. Change the tag and the digest on that image's line (for qBittorrent, in
+   both files listed above), on a branch of its own.
+4. Pull and restart only that service, then check it:
+
+   ```powershell
+   docker compose pull gluetun
+   docker compose up -d gluetun
+   docker compose ps
+   ```
+
+   For the Python base, run `docker compose build --pull archive-controller torznab`
+   and then `docker compose up -d archive-controller torznab`.
+5. If something breaks, put the old line back and run the same two commands.
+   The old image is usually still on disk, so this needs no download.
+
+To see which images and digests are on this machine, and compare them with
+the pins:
+
+```powershell
+docker compose images
+docker image ls --digests
+```
+
 ## Troubleshooting
 
 **I changed `DATA_DIR` but the files still go to the old folder.** Running
@@ -354,7 +409,7 @@ python -m pytest seed-kits/tests -q
 - `kiwix/reader.sh` with kiwix-serve 3.5 served a book (with a space in its
   file name), picked up a second one within its check interval, and waits
   quietly while there are no books; its syntax also passes BusyBox `sh`.
-- Kubo 0.43.2 (`ipfs/kubo:release`) in a network shared with qBittorrent
+- Kubo 0.43.2 (`ipfs/kubo:release`, now pinned as `v0.43.2`) in a network shared with qBittorrent
   5.3.2, as under Gluetun (a stand-in owned the network, since there was no
   VPN account): both started, `seedkit.py all` built, seeded and pinned a test
   kit by filestore, the CIDs it computed matched Kubo's for every file and
