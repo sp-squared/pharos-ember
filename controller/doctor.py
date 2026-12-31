@@ -262,7 +262,8 @@ class Doctor:
         st = read_status(self.reader_status)
         if st is None:
             r.fail("no status from the reader: is it running (docker compose ps kiwix-reader)? "
-                   "A reader started before this check existed writes none: docker compose up -d")
+                   "If its log says it can't write the status file, run "
+                   "docker compose up -d --build archive-controller")
             return
         now = self.now()
         check = _int(st.get("check_seconds"), 60)
