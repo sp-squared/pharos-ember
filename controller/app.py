@@ -1,7 +1,9 @@
 """New Alexandria allocator.
 
 Every CHECK_INTERVAL_SECONDS it:
-  1. rewrites the Kiwix library from the finished .zim files,
+  1. rewrites the Kiwix library from the finished .zim files, and counts
+     everything finished (EPUBs, PDFs and Internet Archive folders too; those
+     open from the search page, only ZIMs open in the Kiwix reader),
   2. syncs its SQLite state with qBittorrent (status, size, finished or not),
   3. reads the sources in feeds.txt and works out each torrent's size and how
      many seeders its swarm has (tracker scrape),
@@ -240,12 +242,14 @@ class Allocator:
         if summary["added"]:
             books = kiwix_library.refresh(c.library_file, c.complete_dir)
         self.write_manifest()
-        self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books, **summary})
+        items = kiwix_library.count_items(c.complete_dir)
+        self.db.set_kv("last_run", {"at": self.now(), "used": used, "books": books,
+                                    "items": items, **summary})
         log.info("cycle done: %d added, %d pruned, %d over quota, %d restarted; "
-                 "%s of %s allocated; %d book(s) in the reader",
+                 "%s of %s allocated; %s",
                  len(summary["added"]), len(summary["pruned"]), len(summary["over_quota"]),
                  len(summary["restarted"]), _fmt_size(used) if used else "0", _fmt_size(c.max_storage),
-                 books)
+                 on_node(items, books))
         return summary
 
     def write_manifest(self) -> dict | None:
@@ -572,6 +576,15 @@ def _fmt_size(n) -> str:
             return f"{n / scale:.2f} {unit}"
 
 
+def on_node(items, zims: int) -> str:
+    """'12 item(s) on the node, 1 of them a Kiwix ZIM in the reader'."""
+    zim_part = (f"{zims} of them a Kiwix ZIM in the reader" if zims == 1
+                else f"{zims} of them Kiwix ZIMs in the reader")
+    if items is None:                      # a last_run saved before items were counted
+        return f"{zims} Kiwix ZIM(s) in the reader"
+    return f"{items} item(s) on the node, {zim_part}"
+
+
 def cli(cfg: Config, args: list[str]) -> int:
     db = StateDB(cfg.db_file)
     cmd = args[0]
@@ -580,7 +593,12 @@ def cli(cfg: Config, args: list[str]) -> int:
         if last:
             print(f"last cycle: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last['at']))}, "
                   f"{_fmt_size(last['used'])} of {_fmt_size(cfg.max_storage)} allocated, "
-                  f"{last['books']} book(s) in the reader")
+                  f"{on_node(last.get('items'), last['books'])}")
+        # counted again now, so a finished download shows without waiting a cycle
+        now = on_node(kiwix_library.count_items(cfg.complete_dir),
+                      kiwix_library.count_zims(cfg.complete_dir))
+        print(f"now: {now}\n  (EPUBs, PDFs and Internet Archive folders open from the search "
+              "page on port 9090; only ZIMs open in the Kiwix reader on 8081)")
         for status, s in sorted(db.summary().items()):
             print(f"{status:12} {s['count']:6}  {_fmt_size(s['bytes'])}")
     elif cmd == "list":

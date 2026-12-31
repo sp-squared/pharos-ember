@@ -5,8 +5,9 @@ and serves them offline through Kiwix.
 
 Pharos Ember is a New Alexandria node: it helps keep open knowledge
 collections alive. It seeds part of them over BitTorrent within a storage
-quota you set, sends that traffic through a VPN, and serves the finished
-books on your own machine through a Kiwix reader. It is built for openly
+quota you set, sends that traffic through a VPN, and lets you read the
+finished books on your own machine: Kiwix ZIMs in a Kiwix reader, EPUBs,
+PDFs and text files from the search page. It is built for openly
 licensed and public-domain collections: Kiwix/Wikimedia ZIM files, Internet
 Archive public-domain items (such as its Project Gutenberg collection), and
 open datasets.
@@ -151,8 +152,12 @@ docker logs -f alexandria-controller
 ```
 
 The controller logs each torrent it adds with its size and seeder count, and
-a summary line each cycle. Books show up at http://localhost:8081 once their
-download finishes. To see what it's tracking:
+a summary line each cycle, such as "37 item(s) on the node, 2 of them Kiwix
+ZIMs in the reader". Every finished item shows up on the search page at
+http://localhost:9090; Kiwix ZIMs also open in the Kiwix reader at
+http://localhost:8081. EPUBs, PDFs and Internet Archive folders (such as the
+Project Gutenberg items) can't open in Kiwix, so they open from the search
+page. To see what it's tracking:
 
 ```bash
 docker exec alexandria-controller python app.py status
@@ -189,16 +194,18 @@ searches two things:
   kits show each work with its edition, license and IPFS link; Project
   Gutenberg EPUBs and Kiwix ZIMs take their titles from the catalog; Internet
   Archive folders their own metadata, and the names of their files are
-  searchable too. **Open** shows a book in the browser (a ZIM opens in the
-  Kiwix reader), **Download** saves it. New books show up within
-  `LIBRARY_SCAN_SECONDS` (5 minutes).
+  searchable too. **Read** opens an EPUB in the browser, one chapter at a
+  time with a contents page; **Read in Kiwix** opens a ZIM in the Kiwix
+  reader; **Open** shows any other file or folder; **Download** saves it.
+  New books show up within `LIBRARY_SCAN_SECONDS` (5 minutes).
 - **In the catalog:** everything the indexer knows (about 100,000 items),
   filtered by kind: books, audiobooks, Kiwix libraries, films, Internet
   Archive, datasets. Items already on this node are marked **On this node**.
 
 The page only reads: it never adds torrents or changes files, and files from
-torrents can't run scripts on it. It is on 127.0.0.1 like the rest; with
-`TORZNAB_BIND=0.0.0.0` your LAN can use it too (then also set `READER_BIND`
+torrents can't run scripts on it. An EPUB's pages open in a sandboxed frame:
+no scripts, no forms, and nothing loaded from other sites. It is on
+127.0.0.1 like the rest; with `TORZNAB_BIND=0.0.0.0` your LAN can use it too (then also set `READER_BIND`
 and `IPFS_GATEWAY_BIND` so its Kiwix and IPFS links work there).
 
 ## Bandwidth limits
@@ -245,10 +252,10 @@ Everything listens on 127.0.0.1 unless you change the `*_BIND` settings.
 | Port | What | Setting |
 |---|---|---|
 | 8080 | qBittorrent WebUI | `WEBUI_BIND` |
-| 8081 | Kiwix reader (your books) | `READER_BIND` |
+| 8081 | Kiwix reader (your ZIM books) | `READER_BIND` |
 | 8082 | IPFS gateway (Kubo) | `IPFS_GATEWAY_BIND` |
 | 5001 | Kubo API and WebUI, always local only | none |
-| 9090 | Search page, and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
+| 9090 | Search page and EPUB reader, and the Torznab indexer for Prowlarr (`/api`) | `TORZNAB_BIND` |
 | `TORRENT_PORT` (6881) | BitTorrent, only without the VPN; behind Gluetun peers come in on the VPN's forwarded port | `TORRENT_PORT` |
 
 Kubo's usual gateway port is 8080, but qBittorrent already holds 8080 in

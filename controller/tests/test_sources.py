@@ -81,3 +81,21 @@ def test_parse_magnet_hex_and_base32():
 
 def test_unknown_line_is_skipped():
     assert sources.expand("ftp://nope", Session({})) == []
+
+
+def test_kiwix_catalog_with_direct_zim_links():
+    # the catalog's format since late 2026: the acquisition link is the .zim itself
+    atom = b"""<?xml version="1.0"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+     <entry><title>PHP Manual</title>
+      <link type="text/html" href="https://browse.library.kiwix.org/content/php.net_en_all_2024-08"/>
+      <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
+            href="https://lb.download.kiwix.org/zim/zimit/php.net_en_all_2024-08.zim" length="32847118"/></entry>
+     <entry><title>Elsewhere</title>
+      <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
+            href="https://mirror.example.org/zim/other.zim"/></entry>
+    </feed>"""
+    s = Session({"https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50": Resp(atom)})
+    out = sources.expand("https://library.kiwix.org/catalog/v2/entries?lang=eng&count=50", s)
+    # a .zim elsewhere has no known .torrent beside it, so it is left out
+    assert [c.url for c in out] == ["https://download.kiwix.org/zim/zimit/php.net_en_all_2024-08.zim.torrent"]

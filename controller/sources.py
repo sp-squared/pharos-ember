@@ -6,8 +6,9 @@ everything it yields: pinned torrents are always added first and never pruned.
     https://example.org/file.torrent       a single .torrent file
     magnet:?xt=urn:btih:...                a magnet link
     https://example.org/feed.xml           an RSS, Atom or OPDS feed (e.g. the
-                                           Kiwix catalog); .zim.meta4 links are
-                                           turned into the .zim.torrent next to them
+                                           Kiwix catalog); its .zim and .zim.meta4
+                                           links are turned into the .zim.torrent
+                                           next to them on download.kiwix.org
     https://example.org/list.txt           a plain list of .torrent/magnet links
     ia:<identifier>                        one Internet Archive item's torrent
     ia-search:<advancedsearch query>       Internet Archive items matching a query
@@ -96,7 +97,17 @@ def _wanted(url: str) -> str | None:
         return url
     if path.endswith(".zim.meta4"):            # Kiwix publishes .torrent beside .meta4
         return url[: url.rindex(".meta4")] + ".torrent"
+    if path.endswith(".zim") and _kiwix_download(url):
+        # the Kiwix catalog now links the .zim itself (since late 2026); its
+        # .torrent sits beside it on download.kiwix.org
+        parts = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit(("https", "download.kiwix.org", parts.path + ".torrent", "", ""))
     return None
+
+
+def _kiwix_download(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "download.kiwix.org" or host.endswith(".download.kiwix.org")
 
 
 def _links_from_xml(body: bytes, base: str) -> list[str]:

@@ -1,4 +1,5 @@
-"""Keeps a Kiwix library.xml listing every finished .zim file.
+"""Keeps a Kiwix library.xml listing every finished .zim file, and counts
+everything else the node holds.
 
 kiwix-serve runs with `--library --monitorLibrary library.xml`, so it picks
 up new books (and drops removed ones) without a restart, and it never sees
@@ -6,6 +7,7 @@ half-downloaded files because qBittorrent keeps those in a separate folder.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -100,10 +102,69 @@ def write_if_changed(library_file: str, content: str) -> bool:
 
 
 def refresh(library_file: str, zim_root: str) -> int:
-    """Rewrite library_file from the ZIMs under zim_root. Returns the book count."""
+    """Rewrite library_file from the ZIMs under zim_root. Returns how many real
+    ZIM files there are (a file named .zim that isn't one is not counted)."""
     os.makedirs(os.path.dirname(library_file) or ".", exist_ok=True)
-    zims = find_zims(zim_root)
+    zims = [p for p in find_zims(zim_root) if _is_zim(p)]   # a misnamed file isn't one
     changed = write_if_changed(library_file, build_library_xml(zims, os.path.dirname(library_file)))
     if changed:
-        log.info("kiwix library updated: %d book(s)", len(zims))
+        log.info("kiwix library updated: %d ZIM file(s)", len(zims))
     return len(zims)
+
+
+def count_zims(root: str) -> int:
+    """How many real ZIM files are under root (what the Kiwix reader serves)."""
+    return sum(1 for p in find_zims(root) if _is_zim(p))
+
+
+def _is_zim(path: str) -> bool:
+    try:
+        return zim_uuid(path) is not None
+    except OSError:
+        return False
+
+
+# The search page (torznab/library.py) lists the same folder by the same
+# rules, so the controller's count matches the number shown there.
+SKIP_NAMES = {"library.xml", "desktop.ini", "thumbs.db", ".ds_store"}
+SKIP_EXT = (".torrent", ".part", ".!qb", ".tmp", ".parts")
+
+
+def _skipped(name: str) -> bool:
+    low = name.lower()
+    return (low.startswith(".") or low in SKIP_NAMES or low.endswith(SKIP_EXT)
+            or low.endswith(".ipfs.json"))
+
+
+def count_items(root: str) -> int:
+    """How many items the node holds in root (its finished downloads), counted
+    the way the search page lists them: each top-level file or folder is one,
+    and a seed kit counts once for itself and once per work it has fetched.
+    EPUBs, PDFs and Internet Archive folders count here; only ZIMs can be
+    opened in the Kiwix reader, the rest open from the search page."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    n = 0
+    for name in names:
+        if _skipped(name):
+            continue
+        path = os.path.join(root, name)
+        kit = os.path.join(path, "about", "catalog.json")
+        if os.path.isdir(path) and os.path.isfile(kit):
+            n += 1 + _kit_works(path, kit)
+        elif os.path.isdir(path) or os.path.isfile(path):
+            n += 1
+    return n
+
+
+def _kit_works(path: str, catalog_json: str) -> int:
+    try:
+        with open(catalog_json, encoding="utf-8") as fh:
+            works = json.load(fh).get("works", [])
+    except (OSError, ValueError, AttributeError) as exc:
+        log.warning("could not read %s: %s", catalog_json, exc)
+        return 0
+    return sum(1 for w in works if isinstance(w, dict) and w.get("file")
+               and os.path.isfile(os.path.join(path, w["file"])))

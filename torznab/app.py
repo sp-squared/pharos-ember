@@ -16,6 +16,8 @@ this node (library.py, search_page.py):
     GET /                                    search page
     GET /search?q=...&where=all|node|catalog&cat=books|audiobooks|...&page=N
     GET /books/<path>                        a finished file (read-only), or a folder listing
+    GET /read/<path>.epub[?ch=N]             an EPUB on this node, read in the browser
+    GET /epub/<path>.epub/<member>           one file from inside that EPUB (epub_reader.py)
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from xml.etree import ElementTree as ET
 
 import requests
 
+import epub_reader
 import importers
 import search_page
 from catalog import CATEGORIES, SUBCATS, Catalog
@@ -188,6 +191,7 @@ class Node:
         self.catalog = Catalog(os.path.join(settings.data_dir, "catalog.db"))
         self.http = http or importers.session()
         self.library = Library(settings.library_dir, self.catalog, settings.library_scan_seconds)
+        self.epubs = epub_reader.Cache()
         self.status: dict[str, dict] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -262,6 +266,24 @@ ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "text/xml
 PAGE_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
                                            "img-src 'self'; form-action 'self'; frame-ancestors 'none'"}
+# the EPUB reader's own page: like PAGE_HEADERS, but it frames the book's pages
+READER_HEADERS = {**PAGE_HEADERS,
+                  "Content-Security-Policy": PAGE_HEADERS["Content-Security-Policy"]
+                  + "; frame-src 'self'"}
+# a page from inside an EPUB: no scripts, no forms, its own origin (sandbox);
+# it may load the book's own pictures, styles and fonts, and only be framed here.
+# A sandboxed page's origin is opaque, so this host is named as well as 'self'.
+EPUB_MEMBER_CSP = ("sandbox; default-src 'none'; img-src {src} data:; "
+                   "style-src {src} 'unsafe-inline'; font-src {src} data:; media-src {src}; "
+                   "form-action 'none'; base-uri 'none'; frame-ancestors {src}")
+HOST_RE = re.compile(r"[A-Za-z0-9.-]+(:\d{1,5})?|\[[0-9A-Fa-f:.]+\](:\d{1,5})?")
+
+
+def epub_member_csp(host: str) -> str:
+    src = "'self'"
+    if host and HOST_RE.fullmatch(host):
+        src += f" http://{host} https://{host}"
+    return EPUB_MEMBER_CSP.format(src=src)
 FUNCTIONS = {"search": None, "book": [7000, 3030], "movie": [2000], "music": [3000],
              "audio": [3000], "tvsearch": "unsupported", "tv-search": "unsupported"}
 
@@ -315,6 +337,10 @@ def make_handler(node: Node):
                     return self._search(params)
                 if path == "/books" or path.startswith("/books/"):
                     return self._book(urllib.parse.unquote(parts.path[len("/books"):]), params)
+                if path.startswith("/read/"):
+                    return self._read(urllib.parse.unquote(parts.path[len("/read/"):]), params)
+                if path.startswith("/epub/"):
+                    return self._epub_member(urllib.parse.unquote(parts.path[len("/epub/"):]))
                 return self._send(404, b"not found", "text/plain")
             except Exception as exc:
                 log.exception("request failed")
@@ -375,6 +401,55 @@ def make_handler(node: Node):
                 return self._send(200, search_page.render_folder(rel, entries),
                                   "text/html; charset=utf-8", PAGE_HEADERS)
             return self._send_file(full, download=params.get("download", [""])[0] == "1")
+
+        # ---------------------------------------------------- EPUB reader
+        def _epub_file(self, rel: str) -> str | None:
+            full = node.library.resolve(rel)
+            if full is None or not os.path.isfile(full) or not full.lower().endswith(".epub"):
+                return None
+            return full
+
+        def _read(self, rel: str, params):
+            rel = rel.strip("/")
+            full = self._epub_file(rel)
+            if full is None:
+                return self._send(404, b"not found", "text/plain")
+            try:
+                book = node.epubs.get(full)
+            except epub_reader.EpubError as exc:
+                log.warning("can't read %s as an EPUB: %s", rel, exc)
+                body = search_page.render_reader_error(rel, str(exc))
+                return self._send(200, body, "text/html; charset=utf-8", PAGE_HEADERS)
+            ch = params.get("ch", [""])[0]
+            index = int(ch) if ch.isdigit() and int(ch) < len(book.spine) else None
+            body = search_page.render_reader(rel, book, index)
+            return self._send(200, body, "text/html; charset=utf-8", READER_HEADERS)
+
+        def _epub_member(self, rest: str):
+            # <path>.epub/<member>: the first ".epub/" that names a book on this node
+            low, start = rest.lower(), 0
+            while True:
+                at = low.find(".epub/", start)
+                if at < 0:
+                    return self._send(404, b"not found", "text/plain")
+                full = self._epub_file(rest[: at + 5])
+                if full is not None:
+                    break
+                start = at + 1
+            name = epub_reader.join("", rest[at + 6:], quoted=False)   # do_GET already decoded it
+            if not name:
+                return self._send(404, b"not found", "text/plain")
+            try:
+                data = epub_reader.member(full, name)
+            except KeyError:
+                return self._send(404, b"not in this book", "text/plain")
+            except epub_reader.EpubError as exc:
+                return self._send(404, str(exc).encode()[:200], "text/plain")
+            return self._send(200, data, epub_reader.member_type(name),
+                              {"Content-Security-Policy": epub_member_csp(self.headers.get("Host", "")),
+                               "X-Content-Type-Options": "nosniff",
+                               "Referrer-Policy": "no-referrer",
+                               "Cache-Control": "private, max-age=3600"})
 
         def _send_file(self, full: str, download: bool):
             size = os.path.getsize(full)
