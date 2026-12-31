@@ -13,7 +13,9 @@
 # and other containers reach the WebUI at http://gluetun:8080 (or
 # http://localhost:8080 if they also use network_mode: "service:gluetun").
 #
-# After the first start, run once from the node folder:
+# The login from .env is written before qBittorrent starts (webui_login.py);
+# the node's controller applies the other settings when it starts. Without
+# the controller, run once from the node folder:
 #     python3 qbittorrent/setup_qbittorrent.py --env-file .env
 services:
   qbittorrent:
@@ -29,8 +31,13 @@ services:
       - TZ=${TZ:-America/Los_Angeles}
       - WEBUI_PORT=8080
       - TORRENTING_PORT=${TORRENT_PORT:-6881}
+      - QBIT_USER=${QBIT_USER:-admin}
+      - QBIT_PASS=${QBIT_PASS:-}
+    # the WebUI login from .env first, then the image's own init
+    entrypoint: ["/bin/sh", "-c", "python3 /pharos/webui_login.py; exec /init"]
     volumes:
       - qbit-config:/config     # a Docker volume (declare it under top-level volumes:)
+      - ./qbittorrent/webui_login.py:/pharos/webui_login.py:ro
       # finished torrents in /downloads/complete, partial ones in
       # /downloads/incomplete (the setup script sets both)
       - ${DATA_DIR}/library:/downloads

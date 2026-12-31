@@ -19,6 +19,8 @@ this node (library.py, search_page.py):
     GET /read/<path>.epub[?ch=N]             an EPUB on this node, read in the browser
     GET /epub/<path>.epub/<member>           one file from inside that EPUB (epub_reader.py)
 
+It refuses to start with an empty or placeholder API_KEY (api_key_problems).
+
 The search also looks inside the Kiwix books (.zim) through the reader
 (kiwix_search.py). And the node's control panel (node_status.py,
 status_page.py, alerts.py):
@@ -30,10 +32,12 @@ status_page.py, alerts.py):
 from __future__ import annotations
 
 import email.utils
+import hmac
 import logging
 import os
 import re
 import mimetypes
+import sys
 import threading
 import time
 import urllib.parse
@@ -97,6 +101,39 @@ class Settings:
         self.vpn_status_url = os.environ.get("VPN_STATUS_URL", "http://gluetun:8000").strip()
         self.kiwix_internal_url = os.environ.get("KIWIX_INTERNAL_URL", "http://kiwix-reader:8080").strip()
         self.alerts = alerts.AlertSettings.from_env()
+
+
+# ------------------------------------------------------------------ API key
+PLACEHOLDER_KEYS = {
+    "apikey", "changeme", "changethis", "default", "example", "key", "password",
+    "placeholder", "secret", "test", "torznab", "yourapikey", "yourkey",
+    "123456", "12345678", "1234567890",
+}
+PLACEHOLDER_HINTS = ("changeme", "placeholder", "yourkey", "yourapikey", "replaceme", "example", "xxxx")
+MIN_API_KEY = 8          # shorter is refused
+GOOD_API_KEY = 20        # shorter still starts, with a warning
+
+
+def api_key_problems(key: str) -> tuple[list[str], list[str]]:
+    """(errors, warnings) for API_KEY (TORZNAB_API_KEY in .env). An error
+    stops the indexer at start; the key itself is never logged."""
+    errors, warnings = [], []
+    k = (key or "").strip()
+    n = "".join(ch for ch in k.lower() if ch not in " -_.")
+    if not k:
+        errors.append("TORZNAB_API_KEY is empty: without it anyone who reaches port 9090 can use "
+                      "the API. Set a long random string in .env.")
+    elif (n in PLACEHOLDER_KEYS or any(h in n for h in PLACEHOLDER_HINTS)
+          or (k.startswith("<") and k.endswith(">")) or len(set(n)) <= 1):
+        errors.append("TORZNAB_API_KEY is a placeholder. Set a long random string in .env, "
+                      "and the same one in Prowlarr.")
+    elif len(k) < MIN_API_KEY:
+        errors.append(f"TORZNAB_API_KEY is shorter than {MIN_API_KEY} characters. "
+                      "Set a long random string in .env.")
+    elif len(k) < GOOD_API_KEY:
+        warnings.append(f"TORZNAB_API_KEY has fewer than {GOOD_API_KEY} characters; "
+                        "a longer random one is safer.")
+    return errors, warnings
 
 
 # ------------------------------------------------------------------ dates
@@ -343,7 +380,10 @@ def make_handler(node: Node):
             return f"http://{host}"
 
         def _authorised(self, params) -> bool:
-            return not settings.api_key or params.get("apikey", [""])[0] == settings.api_key
+            if not settings.api_key:
+                return True
+            given = params.get("apikey", [""])[0]
+            return hmac.compare_digest(given.encode(), settings.api_key.encode())
 
         def do_HEAD(self):
             self.do_GET()
@@ -625,6 +665,13 @@ def main():
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = Settings()
+    errors, warnings = api_key_problems(settings.api_key)
+    for msg in warnings:
+        log.warning("%s", msg)
+    if errors:
+        for msg in errors:
+            log.error("%s", msg)
+        return 1
     node = Node(settings)
     threading.Thread(target=node.refresh_forever, daemon=True, name="refresh").start()
     threading.Thread(target=node.library.scan_forever, daemon=True, name="library").start()
@@ -638,4 +685,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
