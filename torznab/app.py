@@ -101,6 +101,9 @@ class Settings:
         self.vpn_status_url = os.environ.get("VPN_STATUS_URL", "http://gluetun:8000").strip()
         self.kiwix_internal_url = os.environ.get("KIWIX_INTERNAL_URL", "http://kiwix-reader:8080").strip()
         self.alerts = alerts.AlertSettings.from_env()
+        # or just other ports on this host (the homelab templates publish them elsewhere)
+        self.reader_port = env_int("READER_PORT", 8081)
+        self.ipfs_gateway_port = env_int("IPFS_GATEWAY_PORT", 8082)
 
 
 # ------------------------------------------------------------------ API key
@@ -427,8 +430,8 @@ def make_handler(node: Node):
             host = urllib.parse.urlsplit(self._base()).hostname or "localhost"
             if ":" in host:
                 host = f"[{host}]"                      # IPv6
-            return search_page.Links(settings.reader_url or f"http://{host}:8081",
-                                     settings.ipfs_gateway_url or f"http://{host}:8082")
+            return search_page.Links(settings.reader_url or f"http://{host}:{settings.reader_port}",
+                                     settings.ipfs_gateway_url or f"http://{host}:{settings.ipfs_gateway_port}")
 
         def _search(self, params):
             first = lambda k: params.get(k, [""])[0].strip()

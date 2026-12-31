@@ -349,6 +349,24 @@ def test_verify_kit(tmp_path):
     assert app.verify_kit(str(tmp_path / "none"), None) == "no MANIFEST.sha256"
 
 
+def test_verify_kit_with_subfolders(tmp_path):
+    """Kits made with `seedkit.py pack` list files in subfolders."""
+    import hashlib as h
+    import app
+    kit = tmp_path / "packed"
+    (kit / "maps" / "1801").mkdir(parents=True)
+    (kit / "maps" / "1801" / "county.pdf").write_bytes(b"map")
+    (kit / "readme.txt").write_bytes(b"hi")
+    (kit / "MANIFEST.sha256").write_text(
+        f"{h.sha256(b'map').hexdigest()}  maps/1801/county.pdf\n{h.sha256(b'hi').hexdigest()}  readme.txt\n")
+    assert app.verify_kit(str(kit), None) is None
+    (kit / "maps" / "1801" / "county.pdf").write_bytes(b"changed")
+    assert app.verify_kit(str(kit), None) == "maps/1801/county.pdf doesn't match"
+    for bad in ("maps/../../x", "/etc/passwd", "maps//x", "./readme.txt", "maps\\x"):
+        (kit / "MANIFEST.sha256").write_text(f"{'0' * 64}  {bad}\n")
+        assert "bad manifest line" in app.verify_kit(str(kit), None), bad
+
+
 def test_kit_from_mirror_is_checked_and_stopped_if_wrong(tmp_path):
     alloc, qb = setup(tmp_path, {"own": 1}, {"own": 3}, max_storage=20 * 1024 ** 3)
     good, bad = "e" * 40, "f" * 40

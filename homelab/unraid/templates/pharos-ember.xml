@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<!--
+  Pharos Ember for Unraid Community Applications, as a Compose package
+  (Unraid 8.0.0 or newer). It installs homelab/compose.yaml from this repo at
+  the commit below. ComposeSourceCommit must be the full commit of the release
+  being listed: homelab/check_templates.py release fills it in. On Unraid 6.12
+  or 7, use Compose Manager Plus with homelab/compose.yaml instead (see
+  homelab/README.md). Check this file with Validate and Scan on
+  https://ca.unraid.net/submit/new before submitting.
+-->
+<Container version="2">
+  <Name>Pharos Ember</Name>
+  <AppTemplateType>compose</AppTemplateType>
+  <ComposeSourceRepository>https://github.com/sp-squared/pharos-ember</ComposeSourceRepository>
+  <ComposeProjectPath>homelab</ComposeProjectPath>
+  <ComposeSourceCommit>0000000000000000000000000000000000000000</ComposeSourceCommit>
+  <MinVer>8.0.0</MinVer>
+  <Repository>ghcr.io/sp-squared/pharos-ember-controller:0.1.0</Repository>
+  <Project>https://github.com/sp-squared/pharos-ember</Project>
+  <Support>https://github.com/sp-squared/pharos-ember/issues</Support>
+  <Overview>Pharos Ember turns spare array space into a node of an open library. It seeds public-domain and openly licensed collections (Kiwix, Project Gutenberg, Internet Archive public-domain items, OpenStax) over BitTorrent and IPFS, within a storage quota you set, rarest works first, and serves them on your network through a search page and a Kiwix reader. All BitTorrent and IPFS traffic goes through your own WireGuard VPN (Gluetun), and nothing starts without one.</Overview>
+  <Category>Downloaders: Network:Other</Category>
+  <Icon>https://raw.githubusercontent.com/sp-squared/pharos-ember/main/homelab/icon.png</Icon>
+  <WebUI>http://[IP]:[PORT:9090]</WebUI>
+  <Requires>A WireGuard VPN account (Mullvad, ProtonVPN, AirVPN or another provider Gluetun supports). Nothing starts until the VPN settings are filled in.</Requires>
+  <Config Name="VPN provider" Target="VPN_SERVICE_PROVIDER" Default="" Mode="" Description="Your VPN provider as Gluetun names it, e.g. mullvad or protonvpn." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="WireGuard private key" Target="WIREGUARD_PRIVATE_KEY" Default="" Mode="" Description="PrivateKey from your provider's WireGuard config file." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="WireGuard address" Target="WIREGUARD_ADDRESSES" Default="" Mode="" Description="Address from the same file, e.g. 10.2.0.2/32 (IPv4 only is fine)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="qBittorrent password" Target="QBIT_PASS" Default="" Mode="" Description="qBittorrent's WebUI password, set on first start (at least 6 characters; user admin)." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Torznab API key" Target="TORZNAB_API_KEY" Default="" Mode="" Description="A long random string; Prowlarr asks for it." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Appdata" Target="APPDATA_DIR" Default="/mnt/user/appdata/pharos-ember" Mode="" Description="Settings of each service." Type="Variable" Display="advanced" Required="true" Mask="false"/>
+  <Config Name="Library" Target="LIBRARY_DIR" Default="/mnt/user/pharos-ember" Mode="" Description="Where the books are kept (a share with room)." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User that owns the files (Unraid: 99, nobody)." Type="Variable" Display="advanced" Required="true" Mask="false"/>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group that owns the files (Unraid: 100, users)." Type="Variable" Display="advanced" Required="true" Mask="false"/>
+  <Config Name="Storage quota (GB)" Target="MAX_STORAGE_GB" Default="500" Mode="" Description="The most the node may use for its torrents." Type="Variable" Display="always" Required="false" Mask="false"/>
+</Container>

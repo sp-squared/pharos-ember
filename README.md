@@ -39,7 +39,8 @@ pharos-ember/
 ├── qbittorrent/              WebUI login at start, optional setup script (see qbittorrent/README.md)
 ├── kiwix/reader.sh           runs kiwix-serve on the finished books and reloads when they change
 ├── torznab/                  Torznab indexer for Prowlarr over open catalogs (see torznab/README.md)
-├── seed-kits/                kits of open works this node builds and seeds itself (see seed-kits/README.md)
+├── seed-kits/                kits of open works this node builds and seeds itself, or packs from your own folder (see seed-kits/README.md)
+├── homelab/                 one-click templates for CasaOS, Umbrel and Unraid (see homelab/README.md)
 ├── ipfs/init.sh              Kubo (IPFS) settings, applied at every start (see ipfs/README.md)
 ├── LICENSE                   GNU AGPL-3.0
 ├── CONTRIBUTING.md           tests and how to send changes
@@ -421,6 +422,21 @@ reference, without a second copy.
 
 Peers find each other only through `peers.txt`: there is no public directory
 and no automatic discovery, so only nodes you list are read.
+
+## Homelab app stores
+
+`homelab/` packages the node for home servers that install apps from a
+store instead of a repo: CasaOS (and ZimaOS), Umbrel and Unraid, plus a
+`compose.yaml` that runs from published images and one `.env`. Every
+template needs your own WireGuard VPN settings before anything starts, and
+the images have to be published first. See `homelab/README.md`.
+
+## Share your own folder as a seed kit
+
+`python seed-kits/seedkit.py pack ./my-archive --env-file .env --license public-domain`
+hashes a folder of openly licensed files, makes a torrent with IPFS gateway
+web seeds, seeds it pinned and pins it in IPFS; the controller then lists it
+in `node-manifest.json`. See "Pack your own kit" in `seed-kits/README.md`.
 
 ## Search
 
@@ -805,6 +821,7 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `QBIT_ALT_SCHEDULE`, `QBIT_ALT_DAYS` | empty, every_day | when the slower limits apply, e.g. `17:00-23:00` |
 | `LIBRARY_SCAN_SECONDS` | 300 | how often the search page re-reads the books on this node |
 | `READER_URL`, `IPFS_GATEWAY_URL` | this host, ports 8081 and 8082 | where the search page's Kiwix and IPFS links point, if somewhere else |
+| `READER_PORT`, `IPFS_GATEWAY_PORT` | 8081, 8082 | or only their ports on this host, if those differ (homelab templates) |
 | `TORRENT_PORT` | 6881 | BitTorrent port |
 | `WEBUI_BIND`, `READER_BIND` | 127.0.0.1 | set to 0.0.0.0 to open the WebUI or reader to your LAN |
 | `IPFS_GATEWAY_BIND` | 127.0.0.1 | same for the IPFS gateway (Kubo's API always stays on 127.0.0.1) |
@@ -827,6 +844,7 @@ pip install requests defusedxml libzim pytest
 (cd torznab && python -m pytest -q)           # 40 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
+pip install pyyaml && python -m pytest homelab/tests -q   # the homelab templates
 ```
 
 The end-to-end smoke test starts the node without the VPN, gives the
