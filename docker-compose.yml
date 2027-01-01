@@ -169,6 +169,11 @@ services:
       - ALERT_MIN_CYCLE_SECONDS=${ALERT_MIN_CYCLE_SECONDS:-600}
       # don't download files this node already holds under another infohash (content.py)
       - CONTENT_DEDUP=${CONTENT_DEDUP:-true}
+      # hash finished downloads into DATA_DIR/library/hashes (controller/libhash.py)
+      - LIBRARY_HASH=${LIBRARY_HASH:-true}
+      - LIBRARY_HASH_INTERVAL_SECONDS=${LIBRARY_HASH_INTERVAL_SECONDS:-300}
+      - LIBRARY_HASH_SETTLE_SECONDS=${LIBRARY_HASH_SETTLE_SECONDS:-120}
+      - LIBRARY_HASH_ARCHIVES=${LIBRARY_HASH_ARCHIVES:-true}
       - STATE_FILE=/data/state.json
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -186,7 +191,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          # the library hashing pass (pyarrow) runs beside the controller
+          memory: 512M
     restart: unless-stopped
 
   kiwix-reader:

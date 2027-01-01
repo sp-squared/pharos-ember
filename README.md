@@ -506,6 +506,49 @@ qBittorrent's export once the metadata is in. The same torrent listed twice
 in `feeds.txt` is one candidate (pinned if either line pins it).
 `CONTENT_DEDUP=false` turns the check off.
 
+### Library hashes
+
+The controller keeps two tables of what the node holds, as Parquet files in
+`DATA_DIR/library/hashes` (on Windows, for example
+`D:\pharos-ember-data\library\hashes`), so you can open them with DuckDB,
+pandas or Polars:
+
+- **`torrent-files.parquet`**: every file listed in the node's own `.torrent`
+  files (seed kits beside the books, and the cached `.torrent` of each torrent
+  the controller has in qBittorrent), with its path, size, infohashes and, for
+  v2 and hybrid torrents, the file's v2 `merkle_root` (its "pieces root").
+  Nothing is downloaded for it.
+- **`library-files.parquet`**: every finished file under `library/complete`,
+  with md5, SHA-256 and the same v2 Merkle root, plus one row per file inside
+  a `.zip` or `.tar` there (read in place, never extracted to disk). EPUBs are
+  zips too, but they are hashed whole.
+
+A v2 pieces root is the SHA-256 of the file itself only when the file is
+16 KiB or smaller. For anything bigger it is a Merkle root of the file's
+16 KiB blocks, which names the file exactly but can't be compared with a
+SHA-256 from anywhere else, whatever the torrent's piece length. So
+`torrent-files` fills its `sha256` column only for those small files, and the
+real SHA-256 of everything comes from reading the files. Because both tables
+carry the Merkle root, a file on disk joins its torrent's entry on it, and
+`python app.py hashes` counts how many match:
+
+```
+docker compose exec archive-controller python app.py hashes   what the tables hold
+docker compose exec archive-controller python app.py hash     one pass now
+```
+
+It runs after every cycle and every `LIBRARY_HASH_INTERVAL_SECONDS` (5
+minutes), in its own low-priority process, so a download that finishes is
+hashed within minutes and a big ZIM never holds up a cycle. Each file is
+hashed once (`.libhash-state.json` remembers its size and time) and again
+only if it changes; files that leave the node leave the table. Delete
+`library-files.parquet` to hash everything again. The first pass over a
+large library reads every file once, so it takes a while. On the host,
+without Docker: `pip install pyarrow`, then
+`python controller/libhash.py run D:/pharos-ember-data` (it then reads only
+the `.torrent` files in `library/complete`, since the controller's cache is
+inside its Docker volume). `LIBRARY_HASH=false` turns it off.
+
 ## Homelab app stores
 
 `homelab/` packages the node for home servers that install apps from a
@@ -918,6 +961,9 @@ Windows drive's. A folder that reports no size at all can't be checked.
 | `FEDERATION_ALERT_REPEAT_HOURS`, `_MAX_PER_HOUR`, `_DAYS` | 24, 20, 3 | how often one work is alerted, alerts kept per node per hour, how long an alert counts |
 | `ALERT_MIN_CYCLE_SECONDS` | 600 | an alert can start a cycle early, at most this often |
 | `CONTENT_DEDUP` | true | skip torrents whose files are already on the node under another infohash |
+| `LIBRARY_HASH` | true | hash finished downloads into `library/hashes` (see Library hashes) |
+| `LIBRARY_HASH_INTERVAL_SECONDS`, `LIBRARY_HASH_SETTLE_SECONDS` | 300, 120 | how often it looks at least (it also runs after each cycle); how long a file must be unchanged first |
+| `LIBRARY_HASH_ARCHIVES` | true | also hash the files inside `.zip` and `.tar` archives |
 
 The controller also sets qBittorrent's archival options at start
 (`controller/archival.py`: unfinished files in `incomplete/`, space claimed
