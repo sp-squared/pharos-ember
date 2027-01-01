@@ -54,6 +54,7 @@ pharos-ember/
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
     ├── descriptor_fetch.py   ATor catalogue and .torrent descriptor cache
+    ├── magnet_descriptor_fetch.py  resumable metadata-only v1 magnet retrieval
     ├── torrent_inventory.py  recursive v1/v2/hybrid metadata and MD5 mapping
     ├── scratch_worker.py     bounded, resumable legacy-shard hashing
     ├── index_join.py         out-of-core DuckDB joins to Parquet metadata
@@ -556,7 +557,7 @@ inside its Docker volume). `LIBRARY_HASH=false` turns it off.
 
 ### Torrent-to-index hashing pipeline
 
-Four host-side commands extend the library hasher into a resumable pipeline for
+Five host-side commands extend the library hasher into a resumable pipeline for
 large torrent collections. They use the existing dependency-free bencoder,
 PyArrow and DuckDB; no `torf`, `bencodepy` or DuckDB extension is needed. Install
 the pinned dependencies first:
@@ -608,6 +609,36 @@ cache-validation guarantees remain in force. `manifest.json` records original,
 effective and final URL provenance. Wayback availability and rate limits can
 still cause recorded per-item failures. No payload, magnet or qBittorrent
 behavior changes.
+
+**0b. Resume magnet-only metadata retrieval.** Stage 0 intentionally never resolves
+magnets. When a magnet is the only available source, this separate opt-in command
+uses a local `aria2c` executable to request metadata from its trackers and peers:
+
+```powershell
+python controller/magnet_descriptor_fetch.py D:/anna-magnets.txt `
+  --output D:/anna-pipeline/magnet-metadata `
+  --aria2c C:/tools/aria2c.exe --execute
+```
+
+Omit `--execute` for a dry-run plan. Execution is sequential, accepts v1 BTIH
+magnets (hex or Base32), and gives each attempt a fresh scratch directory and a
+180-second hard timeout (`--timeout` changes this). The fixed arguments disable
+configuration loading, RPC and payload following, enable metadata saving, and
+keep DHT state inside scratch. qBittorrent is never contacted. Only one bounded
+`.torrent` whose real v1 infohash matches the magnet is promoted to
+`descriptors/`; malformed, oversized, ambiguous and mismatched outputs stay in
+scratch with `aria2.log` for diagnosis.
+
+Rerunning the same command revalidates and skips completed descriptors, retries
+missing or failed magnets once per invocation, and increments per-magnet attempt
+counts in `results/`. `manifest.json` is atomically updated after every item.
+Input is limited to 100 magnets and 16 MiB by default, and each descriptor to
+64 MiB (`--max-magnets` and `--max-descriptor-size` change these). Peer retrieval
+reveals the requested infohash to trackers and peers just as other BitTorrent
+metadata traffic does. No book payload is intentionally downloaded.
+
+Point Stage 1 at `D:/anna-pipeline/magnet-metadata/descriptors`, alone or beside
+another descriptor directory.
 
 **1. Inventory `.torrent` metadata.** Recursively walk one or more folders and
 write `inventory.jsonl`, bounded Parquet parts and `manifest.json`:
@@ -1125,7 +1156,7 @@ pip install pyyaml && python -m pytest homelab/tests -q   # the homelab template
 Run just the four pipeline stages and their cross-stage contract test with:
 
 ```bash
-python -m pytest -q controller/tests/test_descriptor_fetch.py controller/tests/test_torrent_inventory.py controller/tests/test_scratch_worker.py controller/tests/test_index_join.py controller/tests/test_annas_pipeline.py
+python -m pytest -q controller/tests/test_descriptor_fetch.py controller/tests/test_magnet_descriptor_fetch.py controller/tests/test_torrent_inventory.py controller/tests/test_scratch_worker.py controller/tests/test_index_join.py controller/tests/test_annas_pipeline.py
 ```
 
 The end-to-end smoke test starts the node without the VPN, gives the

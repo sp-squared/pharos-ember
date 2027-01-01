@@ -131,6 +131,7 @@ jobs:
         run: |
           python -m pytest -q -rs \
             controller/tests/test_descriptor_fetch.py \
+            controller/tests/test_magnet_descriptor_fetch.py \
             controller/tests/test_torrent_inventory.py \
             controller/tests/test_scratch_worker.py \
             controller/tests/test_index_join.py \
