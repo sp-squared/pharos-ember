@@ -47,3 +47,33 @@ ia-search:collection:gutenberg AND mediatype:texts
 # Example of a pinned book you always want offline (pick a real file from
 # https://download.kiwix.org/zim/ and add .torrent to its name):
 # keep https://download.kiwix.org/zim/wikibooks/<file>.zim.torrent
+
+# Open reference shelves. Each is its own collection with a cap, so neither
+# can crowd out the feeds above. Keep these last: every line after a
+# `collection` line belongs to it. Take a line out, or change a cap, to suit
+# your node.
+#
+# US government reports: the Internet Archive's scans of federal depository
+# library microfiche (EPA, NASA and Interior Department reports, congressional
+# hearings, 1970s onward). US government works are public domain.
+collection gov-reports 10%
+ia-search:collection:microfiche AND mediatype:texts
+
+# Open textbooks: LibreTexts, one Kiwix catalog entry per subject (the newest
+# ZIM of each), smallest first. LibreTexts books are openly licensed, mostly
+# CC BY-NC-SA; each book's own page gives its license. All thirteen come to
+# about 16 GB, so the cap decides how many fit.
+collection textbooks 10%
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_stats
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_k12
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_workforce
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_phys
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_eng
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_math
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_biz
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_geo
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_med
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_socialsci
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_chem
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_bio
+https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_human

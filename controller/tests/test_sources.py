@@ -122,3 +122,20 @@ def test_starter_lines_in_feeds_txt():
     out = sources.expand(starters[0], Session({url: Resp(atom)}))
     assert out == [sources.Candidate(
         "https://download.kiwix.org/zim/books/gutenberg_en_lcc-p_2026-11a.zim.torrent", True, url)]
+
+
+def test_open_shelves_in_feeds_txt():
+    """The open reference shelves at the end of feeds.txt: each in its own
+    capped collection, and the starter books and big feeds above stay in none."""
+    import os
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "feeds.txt")
+    lines, colls = sources.read_feeds(path)
+    assert {n: c.size for n, c in colls.items()} == {"gov-reports": "10%", "textbooks": "10%"}
+    by = {}
+    for f in lines:
+        by.setdefault(f.collection, []).append(f.line)
+    assert by["gov-reports"] == ["ia-search:collection:microfiche AND mediatype:texts"]
+    assert len(by["textbooks"]) == 13
+    assert all(ln.startswith("https://library.kiwix.org/catalog/v2/entries?name=libretexts.org_en_")
+               for ln in by["textbooks"])
+    assert all(ln.startswith("keep ") for ln in by[None][:3])
