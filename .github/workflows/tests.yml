@@ -19,6 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Never turn a missing wheel into a 15-minute source build on CI.
+  PIP_ONLY_BINARY: ":all:"
   KUBO_VERSION: v0.43.2    # the version seed-kits' CID test was checked against
   KUBO_SHA512: ff9c6ad1220d1eab0eb77b891c02ef986199a730f4ee0b801fc71713c47a799fa98f25d591f628d79427abc26cf7391d78e38ac5424df031b58833436c7eae94
 

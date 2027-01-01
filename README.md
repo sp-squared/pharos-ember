@@ -627,8 +627,8 @@ python controller/index_join.py `
 Other collections are `aarecords_journals` and `aarecords_metadata`; join them
 separately to avoid duplicate records across collections. You can instead pass
 a local Parquet file, directory or glob, or repeat `--dataset` with direct
-`resolve` URLs. Remote downloads resume from the persistent cache on later
-runs. Size `--max-cache-bytes` for the selected collection; the example's
+`resolve` URLs. Cached downloads are reused on later runs; interrupted downloads
+restart. Size `--max-cache-bytes` for the selected collection; the example's
 `aarecords` download is about 51 GB before DuckDB spill space.
 
 The join matches both primary `md5` and every entry in `md5s`, deduplicates
