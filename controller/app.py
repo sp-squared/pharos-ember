@@ -57,6 +57,8 @@ Commands (inside the container: docker exec alexandria-controller python app.py 
     python app.py node            this node's IPNS address and its last publish
     python app.py peers           the other nodes in peers.txt (and found through them) and what they hold
     python app.py alerts          rescue alerts received from other nodes, and those sent
+    python app.py hash            hash the finished downloads now (libhash.py)
+    python app.py hashes          what the library hash tables hold, and what matches
     python app.py vpn             the tunnel, qBittorrent's interface and port, held torrents
     python app.py check           check the whole node in one pass: VPN, qBittorrent
                                   login, Kubo and the Kiwix reader (also --check;
@@ -76,6 +78,13 @@ under another infohash (a ZIM offered by two feeds in two torrents, a seed kit
 with the same CID from a peer); see content.py. CONTENT_DEDUP=false turns
 that off.
 
+After every cycle, and every LIBRARY_HASH_INTERVAL_SECONDS, it hashes what
+has finished downloading (md5, SHA-256 and the v2 Merkle root of each file,
+and of the files inside .zip and .tar archives) and reads the file lists of
+the node's .torrent files, into two Parquet tables in DATA_DIR/library/hashes
+(see libhash.py). It runs in a separate process, so a big ZIM never holds up
+a cycle. LIBRARY_HASH=false turns it off.
+
 It also writes node-status.json there for the control panel on the search
 page (http://localhost:9090/status): storage, the rarest torrents it rescued,
 connected peers and the other nodes. That file never leaves the machine
@@ -94,6 +103,7 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -107,6 +117,7 @@ import content
 import archival
 import doctor
 import kiwix_library
+import libhash
 import manifest
 import sources
 import peers
@@ -220,6 +231,9 @@ class Config:
     # skip torrents whose files this node already holds under another infohash (content.py)
     dedup: bool = env("CONTENT_DEDUP", True, bool)
     max_exports: int = env("MAX_EXPORTS_PER_CYCLE", 20, int)
+    # library hashing (libhash.py): after every cycle and at least this often
+    library_hash: bool = env("LIBRARY_HASH", True, bool)
+    library_hash_interval: float = env("LIBRARY_HASH_INTERVAL_SECONDS", 300, float)
 
     @property
     def peer_import_cap(self) -> int:
@@ -1479,6 +1493,10 @@ def cli(cfg: Config, args: list[str]) -> int:
         for r in sent:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["at"]))
             print(f"  {when}  {r['ih']}  {r['seeders']} seeder  {r['name'] or ''}")
+    elif cmd == "hash":
+        return libhash.main(["run"])
+    elif cmd == "hashes":
+        return libhash.main(["summary"])
     elif cmd == "allow" and len(args) == 2:
         if not db.forget_removal(args[1]):
             print("no removed torrent with that hash")
@@ -1561,6 +1579,9 @@ def main(argv: list[str]) -> int:
                      "(alerts are signed with the node's key)")
         alloc.start_listener()
     guard = start_guard(cfg, halt) if cfg.vpn_guard and not once else None
+    hasher = LibraryHashRunner(cfg.library_hash_interval, halt) if cfg.library_hash and not once else None
+    if hasher is not None:
+        hasher.start()
     if not cfg.vpn_guard:
         log.warning("VPN guard is off (VPN_GUARD=false): torrents keep running if the VPN drops")
     logged_in = False
@@ -1577,6 +1598,8 @@ def main(argv: list[str]) -> int:
                 logged_in = True
                 log.info("connected to qBittorrent %s at %s", qb.version(), cfg.qbit_url)
             alloc.run_once()
+            if hasher is not None:
+                hasher.kick()                 # hash what finished since the last pass
             if once:
                 return 0
         except QbitError as exc:
@@ -1604,10 +1627,69 @@ def main(argv: list[str]) -> int:
                 log.info("rescue alert: starting the next cycle early")
                 break
     halt.set()
+    if hasher is not None:
+        hasher.stop()
     if alloc.listener is not None:
         alloc.listener.stop()
     alloc.db.close()
     return 0
+
+
+class LibraryHashRunner:
+    """Runs `python libhash.py run` in its own process: after each cycle
+    (kick) and at least every `interval` seconds, one pass at a time. Its own
+    process, so hashing never holds up a cycle and pyarrow's memory goes back
+    when the pass ends; on shutdown the pass is stopped and keeps what it
+    finished."""
+
+    def __init__(self, interval: float, halt: threading.Event, command=None) -> None:
+        self.interval, self.halt = interval, halt
+        self.command = command or [sys.executable,
+                                   os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                "libhash.py"), "run"]
+        self._kick = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self.passes = 0
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, daemon=True, name="library-hash").start()
+
+    def kick(self) -> None:
+        self._kick.set()
+
+    def run(self) -> None:
+        while not self.halt.is_set():
+            self.run_pass()
+            self._kick.wait(self.interval)
+            self._kick.clear()
+
+    def run_pass(self) -> int | None:
+        with self._lock:
+            if self.halt.is_set():
+                return None
+            try:
+                self._proc = subprocess.Popen(self.command)
+            except OSError as exc:
+                log.warning("library hashing could not start: %s", exc)
+                return None
+        code = self._proc.wait()
+        self.passes += 1
+        if code not in (0, 3, -signal.SIGTERM):       # 3: another pass was running
+            log.warning("library hashing pass ended with code %s", code)
+        return code
+
+    def stop(self, timeout: float = 8) -> None:
+        self.halt.set()
+        self._kick.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def start_guard(cfg: Config, halt: threading.Event) -> VpnGuard:
