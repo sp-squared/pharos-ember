@@ -53,6 +53,7 @@ pharos-ember/
     ├── qbit.py               qBittorrent Web API client
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
+    ├── descriptor_fetch.py   ATor catalogue and .torrent descriptor cache
     ├── torrent_inventory.py  recursive v1/v2/hybrid metadata and MD5 mapping
     ├── scratch_worker.py     bounded, resumable legacy-shard hashing
     ├── index_join.py         out-of-core DuckDB joins to Parquet metadata
@@ -555,7 +556,7 @@ inside its Docker volume). `LIBRARY_HASH=false` turns it off.
 
 ### Torrent-to-index hashing pipeline
 
-Three host-side commands extend the library hasher into a resumable pipeline for
+Four host-side commands extend the library hasher into a resumable pipeline for
 large torrent collections. They use the existing dependency-free bencoder,
 PyArrow and DuckDB; no `torf`, `bencodepy` or DuckDB extension is needed. Install
 the pinned dependencies first:
@@ -563,6 +564,32 @@ the pinned dependencies first:
 ```bash
 pip install -r controller/requirements.txt
 ```
+
+**0. Fetch ATor torrent descriptors.** Download the catalogue and a bounded,
+verified descriptor cache for Stage 1:
+
+```powershell
+python controller/descriptor_fetch.py --output D:/torrent-metadata
+```
+
+This reads only ATor catalogue JSON and direct HTTP(S) `.torrent` descriptor
+URLs. It downloads no payload data, never resolves magnet links, does not use
+qBittorrent, and executes no third-party code. Valid cached descriptors are
+reused, catalogue BTIH values are checked against descriptor identities, and
+`manifest.json` records the selected catalogue provenance and per-item errors.
+That third-party provenance is not payload authenticity or licensing: verify
+payload hashes and redistribution rights independently before using a payload.
+
+By default, at most 100 torrents are selected; the catalogue response and each
+descriptor are independently limited to 64 MiB. Override these with
+`--max-torrents`, `--max-catalogue-size` and `--max-descriptor-size` (sizes in
+bytes). `--max-data-size` and `--max-torrent-size` set optional aggregate byte
+budgets using the catalogue's declared payload and descriptor sizes; records
+with an unknown size needed for an active budget are skipped. Repeat `--name`
+to select case-insensitive name-substring alternatives. `--min-seeders` filters
+out records below that known seeder count but leaves unknown counts eligible.
+Obsolete and embargoed records are excluded unless `--include-obsolete` or
+`--include-embargo` is supplied.
 
 **1. Inventory `.torrent` metadata.** Recursively walk one or more folders and
 write `inventory.jsonl`, bounded Parquet parts and `manifest.json`:
@@ -641,7 +668,7 @@ batches; output Parquet parts are bounded by `--row-batch-size`.
 Hash and dataset inputs may also be ZIP/TAR containers, gzip-compressed
 Parquet/JSONL, or plain JSONL. Containers are unpacked into the bounded cache
 with member/expansion limits and path-traversal checks. `summary.json` reports
-matched, alternate, unmatched and conflicting hashes. Nothing in stages 1 or 3
+matched, alternate, unmatched and conflicting hashes. Nothing in stages 0, 1 or 3
 downloads book payloads; stage 2 does so only with explicit `--execute`.
 
 ## Homelab app stores
@@ -1077,10 +1104,10 @@ python -m pytest seed-kits/tests -q
 pip install pyyaml && python -m pytest homelab/tests -q   # the homelab templates
 ```
 
-Run just the three pipeline stages and their cross-stage contract test with:
+Run just the four pipeline stages and their cross-stage contract test with:
 
 ```bash
-python -m pytest -q controller/tests/test_torrent_inventory.py controller/tests/test_scratch_worker.py controller/tests/test_index_join.py controller/tests/test_annas_pipeline.py
+python -m pytest -q controller/tests/test_descriptor_fetch.py controller/tests/test_torrent_inventory.py controller/tests/test_scratch_worker.py controller/tests/test_index_join.py controller/tests/test_annas_pipeline.py
 ```
 
 The end-to-end smoke test starts the node without the VPN, gives the
