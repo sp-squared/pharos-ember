@@ -38,6 +38,9 @@ DEFAULT_MAX_CATALOGUE_SIZE = 64 * 1024 ** 2
 DEFAULT_MAX_DESCRIPTOR_SIZE = 64 * 1024 ** 2
 DEFAULT_MAX_TORRENTS = 100
 CHUNK_SIZE = 1024 * 1024
+ANNAS_TORRENT_PREFIX = "https://annas-archive.gl/dyn/small_file/torrents/"
+WAYBACK_PREFIX = "https://web.archive.org/web/"
+MAX_WAYBACK_REDIRECTS = 3
 MANIFEST_NAME = "manifest.json"
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -347,8 +350,54 @@ def _find_cache(selection: dict, output: Path, max_size: int, discover: bool) ->
     return matches[0] if len(matches) == 1 else None
 
 
-def _download(selection: dict, output: Path, max_size: int,
-              timeout: tuple[float, float]) -> dict:
+def _effective_url(url: str, wayback_snapshot: str | None) -> str:
+    """Return the replay URL for recognized Anna's descriptor URLs only."""
+    if not url.startswith(ANNAS_TORRENT_PREFIX):
+        return url
+    if wayback_snapshot is None:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    if (parsed.scheme != "https" or parsed.netloc != "annas-archive.gl"
+            or not parsed.path.startswith("/dyn/small_file/torrents/")
+            or not parsed.path.lower().endswith(".torrent")):
+        return url
+    return f"{WAYBACK_PREFIX}{wayback_snapshot}id_/{url}"
+
+
+def _validate_wayback_url(url: str, *, redirect: bool = False) -> None:
+    """Reject replay requests or redirects outside HTTPS web.archive.org/web/."""
+    label = "redirect" if redirect else "URL"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"rejected malformed Wayback {label} {url!r}") from exc
+    if (parsed.scheme != "https" or parsed.netloc != "web.archive.org"
+            or not parsed.path.startswith("/web/")):
+        raise ValueError(
+            f"rejected Wayback {label} {url!r}: "
+            "only HTTPS web.archive.org/web/ URLs are allowed")
+
+
+def _write_descriptor_response(response: requests.Response, part: Path, max_size: int) -> None:
+    _check_response(response, max_size)
+    with part.open("wb") as fh:
+        size = 0
+        for chunk in response.iter_content(CHUNK_SIZE):
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > max_size:
+                raise ValueError(f"descriptor exceeds {max_size} bytes")
+            fh.write(chunk)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _download_direct(selection: dict, output: Path, max_size: int,
+              timeout: tuple[float, float], wayback_snapshot: str | None = None) -> dict:
     url = selection["record"].get("url")
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ValueError("record has no direct HTTP(S) .torrent URL")
@@ -387,6 +436,59 @@ def _download(selection: dict, output: Path, max_size: int,
     return {"parsed": parsed, "bytes": len(data), "path": final}
 
 
+def _download(selection: dict, output: Path, max_size: int,
+              timeout: tuple[float, float], wayback_snapshot: str | None = None) -> dict:
+    url = selection["record"].get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        raise ValueError("record has no direct HTTP(S) .torrent URL")
+    effective_url = _effective_url(url, wayback_snapshot)
+    if effective_url == url:
+        result = _download_direct(selection, output, max_size, timeout)
+        result["final_url"] = url
+        return result
+
+    declared = selection["torrent_size"]
+    if declared is not None and declared > max_size:
+        raise ValueError(f"catalogue torrent_size {declared} exceeds descriptor limit {max_size}")
+    identity = selection["expected_v1"] or selection["expected_v2"]
+    fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    temporary_name = (_descriptor_filename(selection["stem"], identity) if identity
+                      else f"{selection['stem']}--download-{fingerprint}.torrent")
+    final = output / temporary_name
+    part = Path(str(final) + ".part")
+    final_url = effective_url
+    try:
+        for redirects_followed in range(MAX_WAYBACK_REDIRECTS + 1):
+            _validate_wayback_url(effective_url)
+            with requests.get(effective_url, stream=True, timeout=timeout,
+                              allow_redirects=False) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    if redirects_followed >= MAX_WAYBACK_REDIRECTS:
+                        raise ValueError(
+                            f"Wayback redirect limit exceeded ({MAX_WAYBACK_REDIRECTS})")
+                    location = response.headers.get("Location")
+                    if location is None or not location.strip():
+                        raise ValueError(
+                            f"Wayback redirect from {effective_url!r} has no Location header")
+                    redirect_url = urllib.parse.urljoin(effective_url, location)
+                    _validate_wayback_url(redirect_url, redirect=True)
+                    effective_url = redirect_url
+                    continue
+                _write_descriptor_response(response, part, max_size)
+                final_url = effective_url
+                break
+        data = part.read_bytes()
+        parsed = parse_descriptor(data)
+        _verify_expected(parsed, selection)
+        final = output / _descriptor_filename(selection["stem"], parsed["identity"])
+        os.replace(part, final)
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+    return {"parsed": parsed, "bytes": len(data), "path": final,
+            "final_url": final_url}
+
+
 def _atomic_json(path: Path, value: dict) -> None:
     part = Path(str(path) + ".part")
     try:
@@ -420,8 +522,11 @@ def fetch_descriptors(
     max_descriptor_size: int = DEFAULT_MAX_DESCRIPTOR_SIZE,
     connect_timeout: float = 10.0,
     read_timeout: float = 30.0,
+    wayback_snapshot: str | None = None,
 ) -> dict:
     """Run one descriptor fetch and return its atomically written manifest."""
+    if wayback_snapshot is not None and not re.fullmatch(r"[0-9]{14}", wayback_snapshot):
+        raise ValueError("wayback_snapshot must be exactly 14 digits")
     timeout = (connect_timeout, read_timeout)
     records = load_catalogue(catalogue, max_size=max_catalogue_size, timeout=timeout)
     retrieved_at = _utc_now()
@@ -442,7 +547,11 @@ def fetch_descriptors(
     items = []
     counts = {"downloaded": 0, "reused": 0, "failed": 0}
     for selection in selected:
+        source_url = selection["record"].get("url")
+        effective_url = (_effective_url(source_url, wayback_snapshot)
+                         if isinstance(source_url, str) else source_url)
         item = {"catalogue_index": selection["catalogue_index"],
+                "effective_url": effective_url,
                 "record": selection["record"], "status": "failed"}
         try:
             identity = selection["expected_v1"] or selection["expected_v2"]
@@ -450,10 +559,12 @@ def fetch_descriptors(
             result = _find_cache(selection, output, max_descriptor_size, discover)
             status = "reused"
             if result is None:
-                result = _download(selection, output, max_descriptor_size, timeout)
+                result = _download(selection, output, max_descriptor_size, timeout, wayback_snapshot)
                 status = "downloaded"
             item.update(status=status, path=result["path"].name,
                         bytes=result["bytes"], descriptor=result["parsed"])
+            if status == "downloaded":
+                item["final_url"] = result["final_url"]
             counts[status] += 1
         except Exception as exc:
             item["error"] = f"{type(exc).__name__}: {exc}"
@@ -480,6 +591,7 @@ def fetch_descriptors(
             "max_torrents": max_torrents, "max_catalogue_size": max_catalogue_size,
             "max_descriptor_size": max_descriptor_size,
             "connect_timeout": connect_timeout, "read_timeout": read_timeout,
+            "wayback_snapshot": wayback_snapshot,
         },
         "summary": summary,
         "items": items,
@@ -500,6 +612,12 @@ def _positive(value: str) -> float:
     if number <= 0:
         raise argparse.ArgumentTypeError("must be positive")
     return number
+
+
+def _wayback_snapshot(value: str) -> str:
+    if not re.fullmatch(r"[0-9]{14}", value):
+        raise argparse.ArgumentTypeError("must be exactly 14 digits (YYYYMMDDHHMMSS)")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -524,6 +642,9 @@ def main(argv: list[str] | None = None) -> int:
                         default=DEFAULT_MAX_DESCRIPTOR_SIZE)
     parser.add_argument("--connect-timeout", type=_positive, default=10.0)
     parser.add_argument("--read-timeout", type=_positive, default=30.0)
+    parser.add_argument(
+        "--wayback-snapshot", type=_wayback_snapshot,
+        help="14-digit Wayback snapshot for recognized Anna's descriptor URLs")
     args = parser.parse_args(argv)
     try:
         if not args.max_catalogue_size or not args.max_descriptor_size:
@@ -534,7 +655,8 @@ def main(argv: list[str] | None = None) -> int:
             max_data_size=args.max_data_size, max_torrent_size=args.max_torrent_size,
             max_torrents=args.max_torrents, max_catalogue_size=args.max_catalogue_size,
             max_descriptor_size=args.max_descriptor_size,
-            connect_timeout=args.connect_timeout, read_timeout=args.read_timeout)
+            connect_timeout=args.connect_timeout, read_timeout=args.read_timeout,
+            wayback_snapshot=args.wayback_snapshot)
     except (CatalogueError, OSError, ValueError, requests.RequestException) as exc:
         print(f"descriptor fetch: {exc}", file=sys.stderr)
         return 2

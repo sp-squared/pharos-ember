@@ -83,8 +83,9 @@ class FakeHTTP:
         self.routes = routes
         self.calls = []
 
-    def __call__(self, url, *, stream, timeout):
-        self.calls.append({"url": url, "stream": stream, "timeout": timeout})
+    def __call__(self, url, *, stream, timeout, allow_redirects=True):
+        self.calls.append({"url": url, "stream": stream, "timeout": timeout,
+                           "allow_redirects": allow_redirects})
         assert stream is True
         result = self.routes.get(url)
         if result is None:
@@ -416,3 +417,106 @@ def test_cache_discovery_rejects_ambiguous_valid_candidates(tmp_path):
         path.write_bytes(raw)
 
     assert df._find_cache(selection, tmp_path, 1024 * 1024, True) is None
+
+
+SNAPSHOT = "20261210000000"
+
+
+def test_wayback_effective_url_only_rewrites_annas_descriptors():
+    original = "https://annas-archive.gl/dyn/small_file/torrents/collection.torrent"
+    replay = f"https://web.archive.org/web/{SNAPSHOT}id_/{original}"
+
+    assert df._effective_url(original, None) == original
+    assert df._effective_url(original, SNAPSHOT) == replay
+
+    unchanged = [
+        "https://descriptors.test/collection.torrent",
+        "http://annas-archive.gl/dyn/small_file/torrents/collection.torrent",
+        "https://annas-archive.gl/other/collection.torrent",
+        "https://annas-archive.gl/dyn/small_file/torrents/collection.json",
+        "https://annas-archive.gl:443/dyn/small_file/torrents/collection.torrent",
+    ]
+    for url in unchanged:
+        assert df._effective_url(url, SNAPSHOT) == url
+
+
+@pytest.mark.parametrize("snapshot", ["2026121000000", "202612100000000", "2026121000000a"])
+def test_wayback_snapshot_cli_requires_14_digits(tmp_path, snapshot):
+    catalogue = write_catalogue(tmp_path, [])
+    output = tmp_path / "cache"
+    with pytest.raises(SystemExit) as exc:
+        df.main(["--catalogue", catalogue, "--output", str(output),
+                 "--wayback-snapshot", snapshot])
+    assert exc.value.code == 2
+    assert not output.exists()
+
+
+def test_wayback_rejects_redirect_to_original_host(tmp_path, monkeypatch):
+    raw = make_torrent("payload.bin", 123)
+    original = "https://annas-archive.gl/dyn/small_file/torrents/collection.torrent"
+    record = make_record("Collection", raw, url=original)
+    catalogue = write_catalogue(tmp_path, [record])
+    output = tmp_path / "cache"
+    replay = f"{df.WAYBACK_PREFIX}{SNAPSHOT}id_/{original}"
+    http = install_http(monkeypatch, {
+        replay: FakeResponse(status=302, headers={"Location": original}),
+    })
+
+    args = ["--catalogue", catalogue, "--output", str(output),
+            "--wayback-snapshot", SNAPSHOT, "--connect-timeout", "2",
+            "--read-timeout", "6"]
+    assert df.main(args) == 1
+    item = read_manifest(output)["items"][0]
+    assert item["status"] == "failed"
+    assert item["effective_url"] == replay
+    assert "rejected Wayback redirect" in item["error"]
+    assert original in item["error"]
+    assert [call["url"] for call in http.calls] == [replay]
+    assert http.calls[0]["allow_redirects"] is False
+    assert http.calls[0]["timeout"] == (2.0, 6.0)
+    assert not list(output.glob("*.torrent"))
+    assert not list(output.glob("*.part"))
+
+
+def test_wayback_success_provenance_and_cache_reuse(tmp_path, monkeypatch):
+    raw = make_torrent("payload.bin", 123)
+    original = "https://annas-archive.gl/dyn/small_file/torrents/collection.torrent"
+    record = make_record("Collection", raw, url=original)
+    catalogue = write_catalogue(tmp_path, [record])
+    output = tmp_path / "cache"
+    replay = f"{df.WAYBACK_PREFIX}{SNAPSHOT}id_/{original}"
+    final_url = f"{df.WAYBACK_PREFIX}20261210000001id_/{original}"
+    relative_location = f"/web/20261210000001id_/{original}"
+    http = install_http(monkeypatch, {
+        replay: FakeResponse(status=302, headers={"Location": relative_location}),
+        final_url: raw,
+    })
+    args = ["--catalogue", catalogue, "--output", str(output),
+            "--wayback-snapshot", SNAPSHOT, "--connect-timeout", "3",
+            "--read-timeout", "4"]
+
+    assert df.main(args) == 0
+    first = read_manifest(output)
+    item = first["items"][0]
+    assert item["status"] == "downloaded"
+    assert item["record"] == record
+    assert item["record"]["url"] == original
+    assert item["effective_url"] == replay
+    assert item["final_url"] == final_url
+    assert item["descriptor"]["identity"] == v1_hash(raw)
+    assert item["descriptor"]["infohash_v1"] == v1_hash(raw)
+    assert (output / item["path"]).read_bytes() == raw
+    assert first["configuration"]["wayback_snapshot"] == SNAPSHOT
+    assert [call["url"] for call in http.calls] == [replay, final_url]
+    assert all(call["allow_redirects"] is False for call in http.calls)
+    assert all(call["timeout"] == (3.0, 4.0) for call in http.calls)
+
+    assert df.main(args) == 0
+    second = read_manifest(output)
+    reused = second["items"][0]
+    assert reused["status"] == "reused"
+    assert reused["effective_url"] == replay
+    assert "final_url" not in reused
+    assert second["summary"]["reused"] == 1
+    assert len(http.calls) == 2
+    assert not list(output.glob("*.part"))

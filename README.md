@@ -591,6 +591,24 @@ out records below that known seeder count but leaves unknown counts eligible.
 Obsolete and embargoed records are excluded unless `--include-obsolete` or
 `--include-embargo` is supplied.
 
+ATor's embedded historical Anna's Archive `.gl/dyn/small_file/torrents/` HTTPS
+descriptor URLs may return 404. Use the opt-in `--wayback-snapshot` only when
+needed:
+
+```powershell
+python controller/descriptor_fetch.py --output D:/torrent-metadata --wayback-snapshot 20261210000000 --max-torrents 10
+```
+
+The snapshot must be exactly 14 digits. Only recognized historical Anna's
+Archive HTTPS descriptor URLs are rewritten to
+`https://web.archive.org/web/<snapshot>id_/<original-url>`. At most three
+redirects are followed manually, each restricted to HTTPS
+`https://web.archive.org/web/`. Existing descriptor size, infohash and
+cache-validation guarantees remain in force. `manifest.json` records original,
+effective and final URL provenance. Wayback availability and rate limits can
+still cause recorded per-item failures. No payload, magnet or qBittorrent
+behavior changes.
+
 **1. Inventory `.torrent` metadata.** Recursively walk one or more folders and
 write `inventory.jsonl`, bounded Parquet parts and `manifest.json`:
 
