@@ -37,6 +37,7 @@ def write_magnets(tmp_path, lines, name="magnets.txt"):
 def dummy_executable(tmp_path):
     path = tmp_path / "dummy-aria2c.exe"
     path.write_bytes(b"offline test double; never executed")
+    path.chmod(0o755)
     return path
 
 
