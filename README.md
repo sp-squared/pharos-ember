@@ -53,6 +53,10 @@ pharos-ember/
     ├── qbit.py               qBittorrent Web API client
     ├── sources.py            reads feeds.txt (torrents, magnets, RSS/OPDS, Internet Archive)
     ├── torrentmeta.py        .torrent parsing and tracker scrapes
+    ├── torrent_inventory.py  recursive v1/v2/hybrid metadata and MD5 mapping
+    ├── scratch_worker.py     bounded, resumable legacy-shard hashing
+    ├── index_join.py         out-of-core DuckDB joins to Parquet metadata
+    ├── libhash.py            finished-library hashing and BEP 52 Merkle roots
     ├── kiwix_library.py      writes library.xml (for Kiwix apps that still read it)
     ├── manifest.py           node-manifest.json: what this node shares, for other nodes
     ├── publish.py            publishes the manifest over IPFS (IPNS) with FEDERATION_PUBLISH
@@ -549,6 +553,97 @@ without Docker: `pip install pyarrow`, then
 the `.torrent` files in `library/complete`, since the controller's cache is
 inside its Docker volume). `LIBRARY_HASH=false` turns it off.
 
+### Torrent-to-index hashing pipeline
+
+Three host-side commands extend the library hasher into a resumable pipeline for
+large torrent collections. They use the existing dependency-free bencoder,
+PyArrow and DuckDB; no `torf`, `bencodepy` or DuckDB extension is needed. Install
+the pinned dependencies first:
+
+```bash
+pip install -r controller/requirements.txt
+```
+
+**1. Inventory `.torrent` metadata.** Recursively walk one or more folders and
+write `inventory.jsonl`, bounded Parquet parts and `manifest.json`:
+
+```bash
+python controller/torrent_inventory.py D:/torrent-metadata --output D:/anna-pipeline/inventory
+```
+
+Every non-padding payload records its v1/v2 infohashes, `version`, path, size,
+`merkle_root`, exact `sha256` where available, `md5` and `md5_source`. A 32-hex
+payload basename supplies that file's MD5. A 32-hex `.torrent` filename is used
+only for a single-payload torrent, never copied to every member of a multi-file
+torrent. These filename values are hints until content hashing verifies them.
+
+The same BEP 52 rule as above applies: only a nonempty file of at most 16 KiB
+gets an instant plain SHA-256 from its pieces root. Larger v2/hybrid files keep
+`merkle_root` with `sha256=null`; treating that root as plain SHA-256 would
+corrupt the mapping. Legacy v1 rows stay in the inventory as stage 2's plan.
+
+**2. Hash legacy shards in a sliding scratch window.** First make a dry-run
+plan. Multi-file inventory rows are aggregated by v1 infohash and their sizes
+are summed; Parquet inputs are read in batches.
+
+```bash
+python controller/scratch_worker.py D:/anna-pipeline/inventory --scratch-dir E:/anna-scratch --output-dir D:/anna-pipeline/scratch-results --max-active 2 --max-bytes 200GiB
+```
+
+With `QBIT_USER` and `QBIT_PASS` set in the environment, add `--execute` to
+configure the client, download and process the queue. Use a dedicated headless
+qBittorrent instance: execution changes its global scratch/queue preferences.
+Only torrents bearing this worker's category and ownership tag are eligible for
+cleanup, and a completed Parquet partition is durable before any worker-owned
+download is removed. Pre-existing torrents and paths outside the scratch
+folder are left untouched.
+
+Completed `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz` and related payloads
+are opened in `tarfile` streaming mode, never extracted. Every regular member
+is read in exactly 64 KiB chunks and fed simultaneously to MD5 and SHA-256.
+Computed MD5 remains authoritative; `expected_md5` and `md5_mismatch` record
+agreement with a 32-hex inner filename. Non-TAR payloads are hashed the same
+way. `state.json` makes interrupted downloads, hashing and cleanup retryable.
+
+**3. Join hashes to the Hugging Face index.** Pass the dataset repository URL
+and a collection directly; the command lists that collection's Parquet files
+through the Hugging Face API and caches the downloads locally. This example
+uses the 2026-02-08 snapshot's `aarecords` collection:
+
+```powershell
+python controller/index_join.py `
+  --hashes D:/anna-pipeline/inventory/parquet `
+  --hashes D:/anna-pipeline/scratch-results/partitions `
+  --dataset https://huggingface.co/datasets/maurienne-ai/annas_archive_index_2026-02-08_parquet `
+  --hf-collection aarecords `
+  --output D:/anna-pipeline/joined `
+  --cache-dir E:/anna-index-cache `
+  --temp-dir E:/anna-duckdb-spill `
+  --memory-limit 4GB `
+  --max-cache-bytes 60GiB `
+  --keep-unmatched
+```
+
+Other collections are `aarecords_journals` and `aarecords_metadata`; join them
+separately to avoid duplicate records across collections. You can instead pass
+a local Parquet file, directory or glob, or repeat `--dataset` with direct
+`resolve` URLs. Remote downloads resume from the persistent cache on later
+runs. Size `--max-cache-bytes` for the selected collection; the example's
+`aarecords` download is about 51 GB before DuckDB spill space.
+
+The join matches both primary `md5` and every entry in `md5s`, deduplicates
+identical content, and marks contradictory SHA-256/Merkle provenance instead of
+silently choosing one. It preserves all dataset columns, including `id`,
+`collection`, `source_shard` and `source_line`, alongside hash provenance.
+DuckDB uses a memory limit, temporary spill directory and streaming Arrow
+batches; output Parquet parts are bounded by `--row-batch-size`.
+
+Hash and dataset inputs may also be ZIP/TAR containers, gzip-compressed
+Parquet/JSONL, or plain JSONL. Containers are unpacked into the bounded cache
+with member/expansion limits and path-traversal checks. `summary.json` reports
+matched, alternate, unmatched and conflicting hashes. Nothing in stages 1 or 3
+downloads book payloads; stage 2 does so only with explicit `--execute`.
+
 ## Homelab app stores
 
 `homelab/` packages the node for home servers that install apps from a
@@ -974,12 +1069,18 @@ its category, DHT/PeX on, UPnP off, and the speed limits above). Set
 ## Running the tests
 
 ```bash
-pip install requests defusedxml libzim pytest
-(cd controller && python -m pytest -q)        # 212 tests
+pip install requests defusedxml libzim pyarrow duckdb pytest
+(cd controller && python -m pytest -q)        # Linux; vpnguard requires fcntl
 (cd torznab && python -m pytest -q)           # 57 tests
 python -m unittest discover -s qbittorrent/tests
 python -m pytest seed-kits/tests -q
 pip install pyyaml && python -m pytest homelab/tests -q   # the homelab templates
+```
+
+Run just the three pipeline stages and their cross-stage contract test with:
+
+```bash
+python -m pytest -q controller/tests/test_torrent_inventory.py controller/tests/test_scratch_worker.py controller/tests/test_index_join.py controller/tests/test_annas_pipeline.py
 ```
 
 The end-to-end smoke test starts the node without the VPN, gives the

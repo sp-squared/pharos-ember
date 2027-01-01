@@ -103,6 +103,37 @@ jobs:
             homelab)     python -m pytest homelab/tests -q -rs && python homelab/check_templates.py ;;
           esac
 
+  pipeline:
+    name: pipeline tests (Python 3.15)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: |
+            controller/requirements.txt
+            .github/requirements-test.txt
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r controller/requirements.txt -r .github/requirements-test.txt
+
+      - name: Run tests
+        run: |
+          python -m pytest -q -rs \
+            controller/tests/test_torrent_inventory.py \
+            controller/tests/test_scratch_worker.py \
+            controller/tests/test_index_join.py \
+            controller/tests/test_annas_pipeline.py \
+            controller/tests/test_torrentmeta.py
+
   config:
     name: compose and scripts
     runs-on: ubuntu-24.04
